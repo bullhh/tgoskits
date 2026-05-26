@@ -19,8 +19,8 @@ use alloc::{string::String, vec::Vec};
 
 use axaddrspace::GuestPhysAddr;
 pub use axvmconfig::{
-    AxVMCrateConfig, EmulatedDeviceConfig, PassThroughAddressConfig, PassThroughDeviceConfig,
-    VMInterruptMode, VMType, VmMemConfig, VmMemMappingType,
+    AxVMCrateConfig, EmulatedDeviceConfig, EmulatedDeviceType, PassThroughAddressConfig,
+    PassThroughDeviceConfig, VMInterruptMode, VMType, VmMemConfig, VmMemMappingType,
 };
 
 use crate::VMMemoryRegion;
@@ -47,6 +47,8 @@ pub struct AxVCpuConfig {
     pub bsp_entry: GuestPhysAddr,
     /// The entry address in GPA for the Application Processor (AP).
     pub ap_entry: GuestPhysAddr,
+    /// Whether the guest should be entered like firmware after CPU reset.
+    pub firmware_boot: bool,
 }
 
 /// Ramdisk image information.
@@ -107,6 +109,7 @@ impl From<AxVMCrateConfig> for AxVMConfig {
             cpu_config: AxVCpuConfig {
                 bsp_entry: GuestPhysAddr::from(cfg.kernel.entry_point),
                 ap_entry: GuestPhysAddr::from(cfg.kernel.entry_point),
+                firmware_boot: cfg.kernel.boot_protocol.as_deref() == Some("uefi"),
             },
             image_config: VMImageConfig {
                 kernel_load_gpa: GuestPhysAddr::from(cfg.kernel.kernel_load_addr),
@@ -222,6 +225,11 @@ impl AxVMConfig {
     /// Returns configurations related to VM emulated devices.
     pub fn emu_devices(&self) -> &Vec<EmulatedDeviceConfig> {
         &self.emu_devices
+    }
+
+    /// Adds a new emulated device to the VM configuration.
+    pub fn add_emu_device(&mut self, device: EmulatedDeviceConfig) {
+        self.emu_devices.push(device);
     }
 
     /// Returns configurations related to VM passthrough devices.

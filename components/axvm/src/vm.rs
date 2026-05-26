@@ -12,17 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use core::{alloc::Layout, fmt};
 
 use ax_cpumask::CpuMask;
 use ax_errno::{AxError, AxResult, ax_err, ax_err_type};
+#[cfg(target_arch = "loongarch64")]
+use ax_memory_addr::PAGE_SIZE_4K;
 use ax_memory_addr::{align_down_4k, align_up_4k};
 use axaddrspace::{
     AddrSpace, GuestPhysAddr, HostPhysAddr, HostVirtAddr, MappingFlags, device::AccessWidth,
 };
-use axdevice::{AxVmDeviceConfig, AxVmDevices};
-use axvcpu::{AxVCpu, AxVCpuExitReason};
+#[cfg(target_arch = "aarch64")]
+use axdevice::FwCfgRamRegion;
+use axdevice::{
+    AxVmDeviceConfig, AxVmDevices, FwCfg, FwCfgPlatformConfig, VirtioBlk, VirtioDmaOps,
+};
+use axdevice_base::map_device_of_type;
+use axvcpu::{AxArchVCpu, AxVCpu, AxVCpuExitReason};
 use axvisor_api::vmm::InterruptVector;
 use spin::{Mutex, Once};
 
@@ -40,12 +47,73 @@ use crate::{
 const VM_ASPACE_BASE: usize = 0x0;
 const VM_ASPACE_SIZE: usize = 0x7fff_ffff_f000;
 
+#[cfg(target_arch = "loongarch64")]
+const LOONGARCH_TLBENTRY_VALID: usize = 1 << 0;
+#[cfg(target_arch = "loongarch64")]
+const LOONGARCH_TLBENTRY_DIRTY: usize = 1 << 1;
+#[cfg(target_arch = "loongarch64")]
+const LOONGARCH_TLBENTRY_PLV_ANY: usize = 0b11 << 2;
+#[cfg(target_arch = "loongarch64")]
+const LOONGARCH_TLBENTRY_MAT_CC: usize = 0b01 << 4;
+#[cfg(target_arch = "loongarch64")]
+const LOONGARCH_TLBENTRY_GLOBAL: usize = 1 << 6;
+#[cfg(target_arch = "loongarch64")]
+const LOONGARCH_TLBENTRY_PHYS_MASK: usize = 0x0000_ffff_ffff_f000;
+#[cfg(target_arch = "loongarch64")]
+const LOONGARCH_TLBREHI_PS_4K: usize = 12;
+#[cfg(target_arch = "loongarch64")]
+const LOONGARCH_UART_BASE: usize = 0x1fe0_01e0;
+#[cfg(target_arch = "loongarch64")]
+const LOONGARCH_UART_SIZE: usize = 0x100;
+#[cfg(target_arch = "loongarch64")]
+const LOONGARCH_EXTIOI_VECTOR: usize = 2;
+
 /// A vCPU with architecture-independent interface.
 type VCpu = AxVCpu<AxArchVCpuImpl>;
 /// A reference to a vCPU.
 pub type AxVCpuRef = Arc<VCpu>;
 /// A reference to a VM.
 pub type AxVMRef = Arc<AxVM>;
+
+#[cfg(target_arch = "loongarch64")]
+fn loongarch_tlb_entry(hpa: HostPhysAddr) -> usize {
+    (hpa.as_usize() & LOONGARCH_TLBENTRY_PHYS_MASK)
+        | LOONGARCH_TLBENTRY_VALID
+        | LOONGARCH_TLBENTRY_DIRTY
+        | LOONGARCH_TLBENTRY_PLV_ANY
+        | LOONGARCH_TLBENTRY_MAT_CC
+        | LOONGARCH_TLBENTRY_GLOBAL
+}
+
+#[cfg(target_arch = "loongarch64")]
+unsafe fn loongarch_fill_stage2_tlb(pair_gpa: GuestPhysAddr, entry0: usize, entry1: usize) {
+    let tlbrehi = (pair_gpa.as_usize() & !(PAGE_SIZE_4K * 2 - 1)) | LOONGARCH_TLBREHI_PS_4K;
+    let tlbrehi_reg = tlbrehi;
+    let entry0_reg = entry0;
+    let entry1_reg = entry1;
+
+    unsafe {
+        core::arch::asm!(
+            "csrwr {tlbidx}, 0x10",
+            "csrwr {tlbehi}, 0x11",
+            "csrwr {tlbelo0}, 0x12",
+            "csrwr {tlbelo1}, 0x13",
+            "csrwr {tlbrehi}, 0x8e",
+            "csrwr {entry0}, 0x8c",
+            "csrwr {entry1}, 0x8d",
+            "tlbfill",
+            "dbar 0",
+            tlbidx = inout(reg) (LOONGARCH_TLBREHI_PS_4K << 24) => _,
+            tlbehi = inout(reg) pair_gpa.as_usize() => _,
+            tlbelo0 = inout(reg) entry0 => _,
+            tlbelo1 = inout(reg) entry1 => _,
+            tlbrehi = inout(reg) tlbrehi_reg => _,
+            entry0 = inout(reg) entry0_reg => _,
+            entry1 = inout(reg) entry1_reg => _,
+            options(nostack)
+        );
+    }
+}
 
 struct AxVMInnerConst {
     phys_cpu_ls: PhysCpuList,
@@ -55,6 +123,26 @@ struct AxVMInnerConst {
 
 unsafe impl Send for AxVMInnerConst {}
 unsafe impl Sync for AxVMInnerConst {}
+
+struct PendingFwCfg {
+    base: GuestPhysAddr,
+    size: usize,
+    kernel: &'static [u8],
+    initrd: Option<&'static [u8]>,
+    cmdline: Option<String>,
+    cpu_num: u16,
+    platform: FwCfgPlatformConfig,
+}
+
+struct PendingCfiFlashImage {
+    base: GuestPhysAddr,
+    image: &'static [u8],
+}
+
+struct PendingVirtioBlkImage {
+    base: GuestPhysAddr,
+    image: Vec<u8>,
+}
 
 /// Represents a memory region in a virtual machine.
 #[derive(Debug, Clone)]
@@ -150,6 +238,30 @@ pub struct AxVM {
     id: usize,
     inner_const: Once<AxVMInnerConst>,
     inner_mut: Mutex<AxVMInnerMut>,
+    pending_fw_cfg: Mutex<Option<PendingFwCfg>>,
+    pending_cfi_flash_images: Mutex<Vec<PendingCfiFlashImage>>,
+    pending_virtio_blk_images: Mutex<Vec<PendingVirtioBlkImage>>,
+}
+
+struct VmVirtioDma {
+    vm: AxVMRef,
+}
+
+impl VirtioDmaOps for VmVirtioDma {
+    fn read_from_guest(&self, gpa: GuestPhysAddr, data: &mut [u8]) -> AxResult {
+        self.vm.read_from_guest(gpa, data)
+    }
+
+    fn write_to_guest(&self, gpa: GuestPhysAddr, data: &[u8]) -> AxResult {
+        self.vm.write_to_guest(gpa, data)
+    }
+
+    fn inject_irq(&self, irq: usize) -> AxResult {
+        if let Some(vcpu) = self.vm.vcpu(0) {
+            vcpu.inject_interrupt(irq)?;
+        }
+        Ok(())
+    }
 }
 
 impl AxVM {
@@ -172,6 +284,9 @@ impl AxVM {
                 memory_regions: Vec::new(),
                 vm_status: VMStatus::Loading,
             }),
+            pending_fw_cfg: Mutex::new(None),
+            pending_cfi_flash_images: Mutex::new(Vec::new()),
+            pending_virtio_blk_images: Mutex::new(Vec::new()),
         });
 
         info!("VM created: id={}", result.id());
@@ -186,7 +301,7 @@ impl AxVM {
     }
 
     /// Sets up the VM before booting.
-    pub fn init(&self) -> AxResult {
+    pub fn init(self: &Arc<Self>) -> AxResult {
         let mut inner_mut = self.inner_mut.lock();
 
         let dtb_addr = inner_mut.config.image_config().dtb_load_gpa;
@@ -201,6 +316,7 @@ impl AxVM {
             let arch_config = AxVCpuCreateConfig {
                 mpidr_el1: _pcpu_id as _,
                 dtb_addr: dtb_addr.unwrap_or_default().as_usize(),
+                firmware_boot: inner_mut.config.cpu_config.firmware_boot,
             };
             #[cfg(target_arch = "riscv64")]
             let arch_config = AxVCpuCreateConfig {
@@ -211,6 +327,7 @@ impl AxVM {
             let arch_config = AxVCpuCreateConfig {
                 cpu_id: vcpu_id,
                 dtb_addr: dtb_addr.unwrap_or_default().as_usize(),
+                firmware_boot: inner_mut.config.cpu_config.firmware_boot,
             };
 
             // FIXME: VCpu is neither `Send` nor `Sync` by design, check whether
@@ -292,10 +409,10 @@ impl AxVM {
             )?;
         }
 
-        #[cfg_attr(not(target_arch = "aarch64"), expect(unused_mut))]
         let mut devices = axdevice::AxVmDevices::new(AxVmDeviceConfig {
             emu_configs: inner_mut.config.emu_devices().to_vec(),
         });
+        self.add_special_emulated_devices(&mut devices);
 
         #[cfg(target_arch = "aarch64")]
         {
@@ -339,6 +456,11 @@ impl AxVM {
             }
         }
 
+        devices.install_virtio_blk_irq_ops();
+        self.install_virtio_dma_ops(&devices, Arc::clone(self));
+        self.load_pending_virtio_blk_images(&devices)?;
+        self.load_pending_cfi_flash_images(&devices)?;
+
         self.inner_const.call_once(|| AxVMInnerConst {
             phys_cpu_ls: inner_mut.config.phys_cpu_ls.clone(),
             vcpu_list: vcpu_list.into_boxed_slice(),
@@ -376,6 +498,130 @@ impl AxVM {
         }
         info!("VM setup: id={}", self.id());
         Ok(())
+    }
+
+    fn add_special_emulated_devices(&self, devices: &mut AxVmDevices) {
+        if let Some(pending) = self.pending_fw_cfg.lock().take() {
+            let cmdline = pending.cmdline.as_deref();
+            info!(
+                "Adding fw_cfg device at GPA {:#x}, size {:#x}",
+                pending.base.as_usize(),
+                pending.size
+            );
+            devices.add_mmio_dev(Arc::new(axdevice::FwCfg::new(
+                pending.base,
+                pending.size,
+                pending.kernel,
+                pending.initrd,
+                cmdline,
+                pending.cpu_num,
+                pending.platform,
+            )));
+        }
+    }
+
+    fn install_virtio_dma_ops(&self, devices: &AxVmDevices, vm: AxVMRef) {
+        let dma = Arc::new(VmVirtioDma { vm });
+        for device in devices.iter_mmio_dev() {
+            map_device_of_type(device, |blk: &VirtioBlk| {
+                blk.set_dma_ops(dma.clone());
+            });
+        }
+    }
+
+    fn load_pending_virtio_blk_images(&self, devices: &AxVmDevices) -> AxResult {
+        for pending in self.pending_virtio_blk_images.lock().drain(..) {
+            info!(
+                "Loading virtio block image at GPA {:#x}, size {:#x}",
+                pending.base.as_usize(),
+                pending.image.len()
+            );
+            devices.load_virtio_blk_image(pending.base, pending.image)?;
+        }
+
+        Ok(())
+    }
+
+    fn load_pending_cfi_flash_images(&self, devices: &AxVmDevices) -> AxResult {
+        for pending in self.pending_cfi_flash_images.lock().drain(..) {
+            info!(
+                "Loading CFI flash image at GPA {:#x}, size {:#x}",
+                pending.base.as_usize(),
+                pending.image.len()
+            );
+            devices.load_cfi_flash_image(pending.base, pending.image)?;
+        }
+
+        Ok(())
+    }
+
+    /// Queues an image for a CFI flash device that will be created during VM setup.
+    pub fn add_cfi_flash_image(&self, base: GuestPhysAddr, image: &'static [u8]) {
+        self.pending_cfi_flash_images
+            .lock()
+            .push(PendingCfiFlashImage { base, image });
+    }
+
+    /// Queues a disk image for an emulated virtio block device created during VM setup.
+    pub fn add_virtio_blk_image(&self, base: GuestPhysAddr, image: Vec<u8>) {
+        self.pending_virtio_blk_images
+            .lock()
+            .push(PendingVirtioBlkImage { base, image });
+    }
+
+    /// Adds a QEMU-compatible fw_cfg MMIO device to this VM.
+    pub fn add_fw_cfg_device(
+        &self,
+        base: GuestPhysAddr,
+        size: usize,
+        kernel: &'static [u8],
+        initrd: Option<&'static [u8]>,
+        cmdline: Option<&str>,
+    ) -> AxResult {
+        let cpu_num = self.with_config(|config| config.phys_cpu_ls.cpu_num() as u16);
+        self.with_config(|config| {
+            config.add_emu_device(axvmconfig::EmulatedDeviceConfig {
+                name: format!("fw_cfg@{:x}", base.as_usize()),
+                base_gpa: base.as_usize(),
+                length: size,
+                irq_id: 0,
+                emu_type: axvmconfig::EmulatedDeviceType::FwCfg,
+                cfg_list: Vec::new(),
+            });
+        });
+        self.pending_fw_cfg.lock().replace(PendingFwCfg {
+            base,
+            size,
+            kernel,
+            initrd,
+            cmdline: cmdline.map(String::from),
+            cpu_num,
+            platform: self.fw_cfg_platform_config(),
+        });
+        Ok(())
+    }
+
+    fn fw_cfg_platform_config(&self) -> FwCfgPlatformConfig {
+        #[cfg(target_arch = "aarch64")]
+        static AARCH64_QEMU_VIRT_RAM: [FwCfgRamRegion; 1] = [FwCfgRamRegion {
+            base: 0x4000_0000,
+            size: 0x4000_0000,
+        }];
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            FwCfgPlatformConfig {
+                ram_regions: &AARCH64_QEMU_VIRT_RAM,
+                expose_memmap: false,
+                expose_smbios: false,
+                expose_acpi: false,
+            }
+        }
+
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            FwCfgPlatformConfig::default()
+        }
     }
 
     /// Sets the VM status.
@@ -538,8 +784,11 @@ impl AxVM {
                     true
                 }
                 AxVCpuExitReason::MmioWrite { addr, width, data } => {
-                    self.get_devices()
-                        .handle_mmio_write(*addr, *width, *data as usize)?;
+                    self.handle_mmio_write(*addr, *width, *data as usize)?;
+                    #[cfg(target_arch = "loongarch64")]
+                    if is_loongarch_uart_access(*addr) {
+                        vcpu.inject_interrupt(LOONGARCH_EXTIOI_VECTOR)?;
+                    }
                     true
                 }
                 AxVCpuExitReason::IoRead { port, width } => {
@@ -575,11 +824,40 @@ impl AxVM {
                     )?;
                     true
                 }
-                AxVCpuExitReason::NestedPageFault { addr, access_flags } => self
-                    .inner_mut
-                    .lock()
-                    .address_space
-                    .handle_page_fault(*addr, *access_flags),
+                AxVCpuExitReason::NestedPageFault { addr, access_flags } => {
+                    if self.get_devices().find_mmio_dev(*addr).is_some() {
+                        if let Some(mmio_exit) =
+                            vcpu.get_arch_vcpu().decode_mmio_fault(*addr, *access_flags)
+                        {
+                            match mmio_exit {
+                                AxVCpuExitReason::MmioRead {
+                                    addr,
+                                    width,
+                                    reg,
+                                    reg_width: _,
+                                    signed_ext: _,
+                                } => {
+                                    let val = self.get_devices().handle_mmio_read(addr, width)?;
+                                    vcpu.set_gpr(reg, val);
+                                    true
+                                }
+                                AxVCpuExitReason::MmioWrite { addr, width, data } => {
+                                    self.handle_mmio_write(addr, width, data as usize)?;
+                                    #[cfg(target_arch = "loongarch64")]
+                                    if is_loongarch_uart_access(addr) {
+                                        vcpu.inject_interrupt(LOONGARCH_EXTIOI_VECTOR)?;
+                                    }
+                                    true
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        self.handle_nested_page_fault(*addr, *access_flags)
+                    }
+                }
                 _ => false,
             };
             if !handled {
@@ -589,6 +867,53 @@ impl AxVM {
 
         vcpu.unbind()?;
         Ok(exit_reason)
+    }
+
+    fn handle_nested_page_fault(&self, addr: GuestPhysAddr, access_flags: MappingFlags) -> bool {
+        if self
+            .inner_mut
+            .lock()
+            .address_space
+            .handle_page_fault(addr, access_flags)
+        {
+            return true;
+        }
+
+        #[cfg(target_arch = "loongarch64")]
+        {
+            self.fill_loongarch_stage2_tlb(addr)
+        }
+        #[cfg(not(target_arch = "loongarch64"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    fn fill_loongarch_stage2_tlb(&self, addr: GuestPhysAddr) -> bool {
+        let pair_gpa = GuestPhysAddr::from(addr.as_usize() & !(PAGE_SIZE_4K * 2 - 1));
+        let even_gpa = pair_gpa;
+        let odd_gpa = GuestPhysAddr::from(pair_gpa.as_usize() + PAGE_SIZE_4K);
+
+        let (even_hpa, odd_hpa) = {
+            let inner_mut = self.inner_mut.lock();
+            (
+                inner_mut.address_space.translate(even_gpa),
+                inner_mut.address_space.translate(odd_gpa),
+            )
+        };
+
+        if even_hpa.is_none() && odd_hpa.is_none() {
+            return false;
+        }
+
+        let entry0 = even_hpa.map_or(0, loongarch_tlb_entry);
+        let entry1 = odd_hpa.map_or(0, loongarch_tlb_entry);
+
+        unsafe {
+            loongarch_fill_stage2_tlb(pair_gpa, entry0, entry1);
+        }
+        true
     }
 
     /// Injects an interrupt to the vCPU.
@@ -696,6 +1021,32 @@ impl AxVM {
         }
     }
 
+    /// Reads bytes from guest physical memory.
+    pub fn read_from_guest(&self, gpa_ptr: GuestPhysAddr, data: &mut [u8]) -> AxResult {
+        let g = self.inner_mut.lock();
+        match g.address_space.translated_byte_buffer(gpa_ptr, data.len()) {
+            Some(buffers) => {
+                let mut copied_bytes = 0;
+                for chunk in buffers {
+                    let remaining = data.len() - copied_bytes;
+                    let chunk_size = remaining.min(chunk.len());
+                    data[copied_bytes..copied_bytes + chunk_size]
+                        .copy_from_slice(&chunk[..chunk_size]);
+                    copied_bytes += chunk_size;
+                    if copied_bytes == data.len() {
+                        break;
+                    }
+                }
+                if copied_bytes == data.len() {
+                    Ok(())
+                } else {
+                    ax_err!(InvalidInput, "Insufficient guest memory to read bytes")
+                }
+            }
+            None => ax_err!(InvalidInput, "Failed to translate guest physical address"),
+        }
+    }
+
     /// Writes an object of type `T` to the guest physical address.
     pub fn write_to_guest_of<T>(&self, gpa_ptr: GuestPhysAddr, data: &T) -> AxResult {
         match self
@@ -723,6 +1074,62 @@ impl AxVM {
         }
     }
 
+    /// Writes bytes to guest physical memory.
+    pub fn write_to_guest(&self, gpa_ptr: GuestPhysAddr, data: &[u8]) -> AxResult {
+        match self
+            .inner_mut
+            .lock()
+            .address_space
+            .translated_byte_buffer(gpa_ptr, data.len())
+        {
+            Some(mut buffers) => {
+                let mut copied_bytes = 0;
+                for chunk in buffers.iter_mut() {
+                    let remaining = data.len() - copied_bytes;
+                    let chunk_size = remaining.min(chunk.len());
+                    chunk[..chunk_size]
+                        .copy_from_slice(&data[copied_bytes..copied_bytes + chunk_size]);
+                    copied_bytes += chunk_size;
+                    if copied_bytes == data.len() {
+                        break;
+                    }
+                }
+                if copied_bytes == data.len() {
+                    Ok(())
+                } else {
+                    ax_err!(InvalidInput, "Insufficient guest memory to write bytes")
+                }
+            }
+            None => ax_err!(InvalidInput, "Failed to translate guest physical address"),
+        }
+    }
+
+    fn handle_mmio_write(&self, addr: GuestPhysAddr, width: AccessWidth, data: usize) -> AxResult {
+        if let Some(device) = self.get_devices().find_mmio_dev(addr)
+            && let Some(result) = map_device_of_type(&device, |fw_cfg: &FwCfg| {
+                if fw_cfg.is_dma_address(addr) {
+                    fw_cfg
+                        .write_dma_address(addr, width, data)
+                        .and_then(|desc_addr| {
+                            if let Some(desc_addr) = desc_addr {
+                                fw_cfg.process_dma(
+                                    desc_addr,
+                                    |gpa, data| self.read_from_guest(gpa, data),
+                                    |gpa, data| self.write_to_guest(gpa, data),
+                                )?;
+                            }
+                            Ok(())
+                        })
+                } else {
+                    self.get_devices().handle_mmio_write(addr, width, data)
+                }
+            })
+        {
+            return result;
+        }
+
+        self.get_devices().handle_mmio_write(addr, width, data)
+    }
     /// Allocates an IVC channel for inter-VM communication region.
     ///
     /// ## Arguments
@@ -931,6 +1338,11 @@ impl AxVM {
 
         info!("VM[{}] resources cleanup completed", self.id());
     }
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn is_loongarch_uart_access(addr: GuestPhysAddr) -> bool {
+    (LOONGARCH_UART_BASE..LOONGARCH_UART_BASE + LOONGARCH_UART_SIZE).contains(&addr.as_usize())
 }
 
 impl Drop for AxVM {

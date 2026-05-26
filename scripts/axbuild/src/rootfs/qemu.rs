@@ -73,8 +73,6 @@ impl RootfsQemuWiring {
 /// Controls how aggressively rootfs-related QEMU arguments should be patched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RootfsPatchMode {
-    /// Only replace or insert the `disk0` drive argument.
-    ReplaceDriveOnly,
     /// Ensure a complete disk + virtio block device + user network baseline.
     EnsureDiskBootNet,
 }
@@ -82,7 +80,6 @@ pub(crate) enum RootfsPatchMode {
 /// Patches a QEMU configuration so it points at the provided rootfs image.
 pub(crate) fn patch_rootfs(qemu: &mut QemuConfig, rootfs_path: &Path, mode: RootfsPatchMode) {
     match mode {
-        RootfsPatchMode::ReplaceDriveOnly => replace_drive_arg(&mut qemu.args, rootfs_path),
         RootfsPatchMode::EnsureDiskBootNet => ensure_disk_boot_net_args(qemu, rootfs_path),
     }
 }
@@ -105,32 +102,6 @@ fn drive_file_value(drive_arg: &str) -> Option<&str> {
     drive_arg
         .split(',')
         .find_map(|part| part.strip_prefix("file="))
-}
-
-/// Replaces an existing `disk0` drive argument or inserts one next to the
-/// matching block-device declaration.
-fn replace_drive_arg(args: &mut Vec<String>, rootfs_path: &Path) {
-    let wiring = DEFAULT_ROOTFS_WIRING;
-    let replacement = wiring.drive_arg(rootfs_path);
-    let drive_prefix = wiring.drive_prefix();
-    let mut replaced = false;
-
-    for arg in args.iter_mut() {
-        if arg.starts_with(&drive_prefix) {
-            *arg = replacement.clone();
-            replaced = true;
-        }
-    }
-
-    if replaced {
-        return;
-    }
-
-    if let Some(device_pos) = args.iter().position(|arg| wiring.block_device_matches(arg)) {
-        let insert_pos = device_pos + 1;
-        args.insert(insert_pos, "-drive".to_string());
-        args.insert(insert_pos + 1, replacement);
-    }
 }
 
 /// Ensures a QEMU config contains the standard block device, drive, and user
@@ -239,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_drive_only_accepts_mmio_block_device() {
+    fn ensure_disk_boot_net_accepts_mmio_block_device() {
         let rootfs = Path::new("/tmp/rootfs.img");
         let mut qemu = QemuConfig {
             args: vec![
@@ -249,7 +220,7 @@ mod tests {
             ..Default::default()
         };
 
-        patch_rootfs(&mut qemu, rootfs, RootfsPatchMode::ReplaceDriveOnly);
+        patch_rootfs(&mut qemu, rootfs, RootfsPatchMode::EnsureDiskBootNet);
 
         assert_eq!(
             qemu.args,
@@ -258,6 +229,10 @@ mod tests {
                 "virtio-blk-device,drive=disk0".to_string(),
                 "-drive".to_string(),
                 "id=disk0,if=none,format=raw,file=/tmp/rootfs.img".to_string(),
+                "-device".to_string(),
+                "virtio-net-pci,netdev=net0".to_string(),
+                "-netdev".to_string(),
+                "user,id=net0".to_string(),
             ]
         );
     }

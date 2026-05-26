@@ -21,7 +21,7 @@ use aarch64_sysreg::SystemRegType;
 use ax_errno::AxResult;
 use axaddrspace::device::{AccessWidth, DeviceAddrRange, SysRegAddr, SysRegAddrRange};
 use axdevice_base::{BaseDeviceOps, EmuDeviceType};
-use axvisor_api::time::{current_time_nanos, register_timer};
+use axvisor_api::time::{current_time_nanos, register_timer, ticks_to_nanos};
 use log::info;
 
 impl BaseDeviceOps<SysRegAddrRange> for SysCntpTvalEl0 {
@@ -52,9 +52,15 @@ impl BaseDeviceOps<SysRegAddrRange> for SysCntpTvalEl0 {
     ) -> AxResult {
         info!("Write to emulator register: {addr:?}, value: {val}");
         let now = current_time_nanos();
-        info!("Current time: {}, deadline: {}", now, now + val as u64);
+        let timer_delta = ticks_to_nanos(val as u64);
+        info!(
+            "Current time: {}, timer delta: {}, deadline: {}",
+            now,
+            timer_delta,
+            now + timer_delta
+        );
         register_timer(
-            Duration::from_nanos(now + val as u64),
+            Duration::from_nanos(now + timer_delta),
             Box::new(|_| {
                 crate::api_reexp::hardware_inject_virtual_interrupt(30);
             }),

@@ -1,3 +1,5 @@
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use ax_errno::AxResult;
 #[cfg(not(target_arch = "loongarch64"))]
 use ax_errno::ax_err;
@@ -6,7 +8,7 @@ use axvcpu::{AxArchVCpu, AxVCpuExitReason};
 
 use crate::context_frame::{LoongArchContextFrame, LoongArchGuestSystemRegisters};
 #[cfg(target_arch = "loongarch64")]
-use crate::exception::{TrapKind, handle_exception_irq, handle_exception_sync};
+use crate::exception::{TrapKind, current_badi, handle_exception_irq, handle_exception_sync};
 
 #[cfg(target_arch = "loongarch64")]
 unsafe extern "C" {
@@ -16,6 +18,10 @@ unsafe extern "C" {
 #[cfg(target_arch = "loongarch64")]
 #[ax_percpu::def_percpu]
 static HOST_SP: usize = 0;
+
+#[cfg(target_arch = "loongarch64")]
+static LOGGED_MMIO_DECODE_FAILURE: AtomicBool = AtomicBool::new(false);
+const QEMU_VIRT_UART_EIOINTC_VECTOR: usize = 0;
 
 #[cfg(target_arch = "loongarch64")]
 unsafe fn save_host_sp() {
@@ -31,13 +37,16 @@ pub struct LoongArchVCpu {
     #[allow(dead_code)]
     host_stack_top: usize,
     guest_system_regs: LoongArchGuestSystemRegisters,
+    last_badi: usize,
     cpu_id: usize,
+    firmware_boot: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct LoongArchVCpuCreateConfig {
     pub cpu_id: usize,
     pub dtb_addr: usize,
+    pub firmware_boot: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -52,13 +61,17 @@ impl AxArchVCpu for LoongArchVCpu {
 
     fn new(_vm_id: usize, _vcpu_id: usize, config: Self::CreateConfig) -> AxResult<Self> {
         let mut ctx = LoongArchContextFrame::default();
-        ctx.set_argument(config.dtb_addr);
+        if !config.firmware_boot {
+            ctx.set_argument(config.dtb_addr);
+        }
 
         Ok(Self {
             ctx,
             host_stack_top: 0,
             guest_system_regs: LoongArchGuestSystemRegisters::default(),
+            last_badi: 0,
             cpu_id: config.cpu_id,
+            firmware_boot: config.firmware_boot,
         })
     }
 
@@ -82,6 +95,7 @@ impl AxArchVCpu for LoongArchVCpu {
         {
             let exit_reason = unsafe {
                 save_host_sp();
+                self.clear_guest_llbit();
                 self.restore_vm_system_regs();
                 self.run_guest()
             };
@@ -112,8 +126,35 @@ impl AxArchVCpu for LoongArchVCpu {
         self.ctx.set_gpr(idx, val);
     }
 
+    fn decode_mmio_fault(
+        &mut self,
+        fault_addr: GuestPhysAddr,
+        access_flags: axaddrspace::MappingFlags,
+    ) -> Option<AxVCpuExitReason> {
+        let exit =
+            crate::mmio::decode_mmio_fault(&mut self.ctx, self.last_badi, fault_addr, access_flags);
+        #[cfg(target_arch = "loongarch64")]
+        if exit.is_none() && !LOGGED_MMIO_DECODE_FAILURE.swap(true, Ordering::Relaxed) {
+            let (rj, rj_value, normal_addr, ptr_addr) =
+                crate::mmio::describe_mmio_fault(&self.ctx, self.last_badi);
+            log::warn!(
+                "LoongArch MMIO decode failed: addr={:#x}, flags={:?}, sepc={:#x}, gbadi={:#x}, \
+                 rj={}, rj_value={:#x}, normal_addr={:#x}, ptr_addr={:#x}",
+                fault_addr.as_usize(),
+                access_flags,
+                self.ctx.sepc,
+                self.last_badi,
+                rj,
+                rj_value,
+                normal_addr,
+                ptr_addr
+            );
+        }
+        exit
+    }
+
     fn inject_interrupt(&mut self, vector: usize) -> AxResult {
-        crate::registers::inject_interrupt(vector);
+        self.inject_interrupt_to_guest_state(vector);
         Ok(())
     }
 
@@ -128,8 +169,10 @@ impl LoongArchVCpu {
     }
 
     fn init_vm_context(&mut self, config: LoongArchVCpuSetupConfig) {
-        self.ctx.crmd = 0x5;
+        let crmd = if self.firmware_boot { 0x8 } else { 0x5 };
+        self.ctx.crmd = crmd;
         self.ctx.prmd = 0;
+        self.ctx.euen = 0;
         self.ctx.estat = 0;
 
         if config.passthrough_timer {
@@ -140,9 +183,44 @@ impl LoongArchVCpu {
             log::trace!("LoongArch passthrough interrupt mode enabled");
         }
 
+        self.guest_system_regs.gcrmd = crmd;
+        self.guest_system_regs.gprmd = 0;
+        self.guest_system_regs.geuen = 0;
+        self.guest_system_regs.gmisc = 0;
+        self.guest_system_regs.gecfg = 0;
+        self.guest_system_regs.gasid = 0xa << 16;
+        self.guest_system_regs.gstat = 0x2;
         self.guest_system_regs.gpgdl = 0;
         self.guest_system_regs.gpgdh = 0;
         self.guest_system_regs.geentry = 0;
+        self.guest_system_regs.gstlbps = 14;
+        self.guest_system_regs.grvacfg = 0;
+        self.guest_system_regs.gcpuid = self.cpu_id;
+        self.guest_system_regs.gprcfg1 = 8 | (0x2f << 4) | (7 << 12);
+        self.guest_system_regs.gprcfg2 = 0x3fff_f000;
+        self.guest_system_regs.gprcfg3 = 2 | (63 << 4) | (7 << 12) | (8 << 20);
+        self.guest_system_regs.gtmid = self.cpu_id;
+        self.guest_system_regs.gcntc = 0;
+    }
+
+    fn inject_interrupt_to_guest_state(&mut self, vector: usize) {
+        if vector > crate::registers::INT_IPI {
+            log::warn!("LoongArch64: invalid interrupt vector {vector}");
+            return;
+        }
+
+        self.ctx.estat |= 1usize << vector;
+        if vector == crate::registers::INT_HWI0 {
+            crate::exception::set_guest_eiointc_pending(
+                &mut self.guest_system_regs,
+                QEMU_VIRT_UART_EIOINTC_VECTOR,
+            );
+        }
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    fn clear_guest_llbit(&mut self) {
+        self.guest_system_regs.gllbctl |= crate::registers::LLBCTL_WCLLB;
     }
 
     #[cfg(target_arch = "loongarch64")]
@@ -190,9 +268,12 @@ impl LoongArchVCpu {
         unsafe {
             self.guest_system_regs.store();
         }
+        self.last_badi = current_badi();
 
         match exit_reason {
-            TrapKind::Synchronous => handle_exception_sync(&mut self.ctx),
+            TrapKind::Synchronous => {
+                handle_exception_sync(&mut self.ctx, &mut self.guest_system_regs, self.cpu_id)
+            }
             TrapKind::Irq => handle_exception_irq(&mut self.ctx),
         }
     }

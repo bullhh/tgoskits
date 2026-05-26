@@ -1,0 +1,54 @@
+# Minimal AArch64 QEMU virt UEFI guest.
+#
+# The EDK2 ArmVirtQemu firmware is loaded as the first image and Linux EFI
+# kernel/initrd/cmdline are passed to firmware through the emulated fw_cfg MMIO
+# device, matching QEMU's -kernel/-initrd/-append UEFI boot path.
+
+[base]
+id = 1
+name = "aarch64-uefi-linux"
+vm_type = 1
+cpu_num = 1
+phys_cpu_ids = [0]
+
+[kernel]
+entry_point = 0x0000_0000
+image_location = "memory"
+boot_protocol = "uefi"
+kernel_path = "/home/szy/.local/opt/qemu-9.2.4/share/qemu/edk2-aarch64-code.fd"
+kernel_load_addr = 0x0000_0000
+uefi_vars_path = "/home/szy/.local/opt/qemu-9.2.4/share/qemu/edk2-arm-vars.fd"
+
+# The Linux image must be an EFI-stub-capable AArch64 Image.  A regular
+# arch/arm64/boot/Image is accepted by ArmVirtPkg's QemuKernelLoaderFsDxe.
+bios_path = "/home/szy/work/hypervisor/uefi/arm/tgoskits/os/axvisor/tmp/images/qemu_aarch64_linux/qemu-aarch64"
+cmdline = "root=/dev/vda rw init=/init console=ttyAMA0 earlycon=pl011,0x09000000,115200 nokaslr"
+disk_path = "/home/szy/work/hypervisor/uefi/arm/tgoskits/os/axvisor/tmp/images/qemu_aarch64_linux/rootfs.img"
+
+# Firmware uses this DTB to discover the QEMU virt platform before it loads the
+# Linux EFI stub.
+dtb_path = "uefi-aarch64-qemu-smp1.dtb"
+dtb_load_addr = 0x4000_0000
+
+memory_regions = [
+  [0x0000_0000, 0x0400_0000, 0x7, 0], # Firmware code flash backing window.
+  [0x4000_0000, 0x4000_0000, 0x7, 0], # 1 GiB guest RAM.
+]
+
+[devices]
+interrupt_mode = "passthrough"
+
+emu_devices = [
+  ["cfi-flash", 0x0400_0000, 0x0400_0000, 0, 0x6, [0x4_0000]],
+  ["fw_cfg", 0x0902_0000, 0x18, 0, 0x3, []],
+  ["pl031", 0x0901_0000, 0x1000, 0, 0x5, []],
+  ["virtio-blk", 0x0a00_0000, 0x200, 48, 0xE1, []],
+  ["gppt-gicd", 0x0800_0000, 0x1_0000, 0, 0x21, []],
+  ["gppt-gicr", 0x080a_0000, 0x2_0000, 0, 0x20, [1, 0x2_0000, 0]],
+]
+
+passthrough_devices = []
+passthrough_addresses = [
+  [0x0900_0000, 0x0000_1000], # PL011 UART.
+]
+excluded_devices = []

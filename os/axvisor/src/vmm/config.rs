@@ -236,11 +236,7 @@ pub fn init_guest_vm(raw_cfg: &str) -> AxResult<usize> {
 
     vm_alloc_memorys(&vm_create_config, &vm);
 
-    let main_mem = vm
-        .memory_regions()
-        .first()
-        .cloned()
-        .expect("VM must have at least one memory region");
+    let main_mem = select_main_memory_region(&vm_create_config, &vm);
 
     config_guest_address(&vm, &main_mem);
 
@@ -261,6 +257,10 @@ pub fn init_guest_vm(raw_cfg: &str) -> AxResult<usize> {
 
 fn config_guest_address(vm: &VM, main_memory: &VMMemoryRegion) {
     vm.with_config(|config| {
+        if config.cpu_config.firmware_boot {
+            return;
+        }
+
         if let Some(kernel_addr) =
             adjusted_kernel_load_gpa(main_memory, config.image_config.bios_load_gpa)
         {
@@ -271,6 +271,28 @@ fn config_guest_address(vm: &VM, main_memory: &VMMemoryRegion) {
             config.relocate_kernel_image(kernel_addr);
         }
     });
+}
+
+fn select_main_memory_region(vm_create_config: &AxVMCrateConfig, vm: &VM) -> VMMemoryRegion {
+    let memory_regions = vm.memory_regions();
+    let configured_regions = &vm_create_config.kernel.memory_regions;
+
+    memory_regions
+        .iter()
+        .zip(configured_regions.iter())
+        .filter(|(_, config)| {
+            config.map_type != VmMemMappingType::MapReserved
+                && config.gpa != vm_create_config.kernel.kernel_load_addr
+        })
+        .max_by_key(|(region, _)| region.size())
+        .map(|(region, _)| region.clone())
+        .or_else(|| {
+            memory_regions
+                .iter()
+                .max_by_key(|region| region.size())
+                .cloned()
+        })
+        .expect("VM must have at least one memory region")
 }
 
 fn vm_alloc_memorys(vm_create_config: &AxVMCrateConfig, vm: &VM) {

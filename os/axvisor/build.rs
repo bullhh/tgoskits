@@ -116,7 +116,9 @@ struct MemoryImage {
     pub kernel: PathBuf,
     pub dtb: Option<PathBuf>,
     pub bios: Option<PathBuf>,
+    pub uefi_vars: Option<PathBuf>,
     pub ramdisk: Option<PathBuf>,
+    pub disk: Option<PathBuf>,
 }
 
 fn parse_config_file(config_file: &ConfigFile) -> Option<MemoryImage> {
@@ -146,23 +148,30 @@ fn parse_config_file(config_file: &ConfigFile) -> Option<MemoryImage> {
         .and_then(|v| v.as_str())
         .map(|v| convert_to_absolute(&config_file.path, v));
 
-    let enable_bios = config
-        .get("kernel")?
-        .as_table()?
+    let kernel_config = config.get("kernel")?.as_table()?;
+
+    let enable_bios = kernel_config
         .get("enable_bios")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let bios = if enable_bios {
-        config
-            .get("kernel")?
-            .as_table()?
+    let uses_uefi_fw_cfg = kernel_config.get("boot_protocol").and_then(|v| v.as_str())
+        == Some("uefi")
+        && kernel_config.get("bios_path").is_some();
+
+    let bios = if enable_bios || uses_uefi_fw_cfg {
+        kernel_config
             .get("bios_path")
             .and_then(|v| v.as_str())
             .map(|v| convert_to_absolute(&config_file.path, v))
     } else {
         None
     };
+
+    let uefi_vars = kernel_config
+        .get("uefi_vars_path")
+        .and_then(|v| v.as_str())
+        .map(|v| convert_to_absolute(&config_file.path, v));
 
     let ramdisk = config
         .get("kernel")?
@@ -171,12 +180,21 @@ fn parse_config_file(config_file: &ConfigFile) -> Option<MemoryImage> {
         .and_then(|v| v.as_str())
         .map(|v| convert_to_absolute(&config_file.path, v));
 
+    let disk = config
+        .get("kernel")?
+        .as_table()?
+        .get("disk_path")
+        .and_then(|v| v.as_str())
+        .map(|v| convert_to_absolute(&config_file.path, v));
+
     Some(MemoryImage {
         id,
         kernel,
         dtb,
         bios,
+        uefi_vars,
         ramdisk,
+        disk,
     })
 }
 
@@ -213,7 +231,23 @@ fn generate_guest_img_loading_functions(
                 None => quote! { None },
             };
 
+            let uefi_vars = match files.uefi_vars {
+                Some(v) => {
+                    let s = v.canonicalize().unwrap().display().to_string();
+                    quote! { Some(include_bytes!(#s)) }
+                }
+                None => quote! { None },
+            };
+
             let ramdisk = match files.ramdisk {
+                Some(v) => {
+                    let s = v.canonicalize().unwrap().display().to_string();
+                    quote! { Some(include_bytes!(#s)) }
+                }
+                None => quote! { None },
+            };
+
+            let disk = match files.disk {
                 Some(v) => {
                     let s = v.canonicalize().unwrap().display().to_string();
                     quote! { Some(include_bytes!(#s)) }
@@ -227,7 +261,9 @@ fn generate_guest_img_loading_functions(
                     kernel: include_bytes!(#kernel),
                     dtb: #dtb,
                     bios: #bios,
+                    uefi_vars: #uefi_vars,
                     ramdisk: #ramdisk,
+                    disk: #disk,
                 }
             });
         }
@@ -244,8 +280,12 @@ fn generate_guest_img_loading_functions(
             pub dtb: Option<&'static [u8]>,
             /// bios image
             pub bios: Option<&'static [u8]>,
+            /// UEFI variable-store flash image
+            pub uefi_vars: Option<&'static [u8]>,
             /// ramdisk image
             pub ramdisk: Option<&'static [u8]>,
+            /// disk image
+            pub disk: Option<&'static [u8]>,
         }
 
         /// Get memory images from config file.

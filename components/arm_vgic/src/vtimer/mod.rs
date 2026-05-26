@@ -27,11 +27,17 @@ pub use cntpct_el0::SysCntpctEl0;
 mod cntp_tval_el0;
 pub use cntp_tval_el0::SysCntpTvalEl0;
 
+mod cntv_timer;
+pub use cntv_timer::{SysCntvCtlEl0, SysCntvCvalEl0, SysCntvTvalEl0};
+
 /// Create a collection of system register devices.
 pub fn get_sysreg_device() -> Vec<Arc<dyn BaseSysRegDeviceOps>> {
     vec![
         Arc::new(SysCntpCtlEl0::new()),
         Arc::new(SysCntpctEl0::new()),
         Arc::new(SysCntpTvalEl0::new()),
+        Arc::new(SysCntvCtlEl0::new()),
+        Arc::new(SysCntvCvalEl0::new()),
+        Arc::new(SysCntvTvalEl0::new()),
     ]
 }

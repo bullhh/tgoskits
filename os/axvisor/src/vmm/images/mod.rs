@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use alloc::boxed::Box;
 use ax_errno::AxResult;
 use axaddrspace::GuestPhysAddr;
 
 use axvm::VMMemoryRegion;
-use axvm::config::AxVMCrateConfig;
+use axvm::config::{AxVMCrateConfig, EmulatedDeviceType};
 use byte_unit::Byte;
 
 use crate::hal::CacheOp;
@@ -97,7 +98,12 @@ impl ImageLoader {
             _ => unimplemented!(
                 "Check your \"image_location\" in config.toml, \"memory\" and \"fs\" are supported,\n NOTE: \"fs\" feature should be enabled if you want to load images from filesystem. (APP_FEATURES=fs)"
             ),
-        }
+        }?;
+
+        #[cfg(feature = "fs")]
+        self.load_virtio_blk_disk_from_filesystem()?;
+
+        Ok(())
     }
 
     /// Load VM images from memory
@@ -113,11 +119,29 @@ impl ImageLoader {
         load_vm_image_from_memory(vm_imags.kernel, self.kernel_load_gpa, self.vm.clone())
             .expect("Failed to load VM images");
 
-        // Load Ramdisk image and record its size before regenerating the DTB.
-        if let Some(buffer) = vm_imags.ramdisk {
+        // Direct Linux boot expects Axvisor to place the ramdisk in guest RAM.
+        // UEFI boot receives initrd through fw_cfg so EDK2 can publish the
+        // standard EFI initrd media device path before entering the kernel.
+        if self.config.kernel.boot_protocol.as_deref() != Some("uefi")
+            && let Some(buffer) = vm_imags.ramdisk
+        {
             self.load_ramdisk_from_memory(buffer)
                 .expect("Failed to load Ramdisk images");
         }
+
+        #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+        {
+            self.add_uefi_fw_cfg_from_memory(vm_imags.bios, vm_imags.ramdisk)?;
+            #[cfg(feature = "fs")]
+            if vm_imags.bios.is_none()
+                && let Some(guest_kernel_path) = self.config.kernel.bios_path.as_deref()
+            {
+                self.add_uefi_fw_cfg_from_filesystem(guest_kernel_path)?;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        self.add_uefi_vars_flash_from_memory(vm_imags.uefi_vars)?;
+        self.add_virtio_blk_disk_from_memory(vm_imags.disk)?;
         // Load DTB image
         let vm_config = axvm::config::AxVMConfig::from(self.config.clone());
 
@@ -162,6 +186,17 @@ impl ImageLoader {
             let load_gpa = self
                 .bios_load_gpa
                 .expect("BIOS image present but BIOS load addr is missed");
+            if self.config.kernel.boot_protocol.as_deref() == Some("uefi") {
+                let flash_len = self
+                    .config
+                    .kernel
+                    .memory_regions
+                    .iter()
+                    .find(|region| region.gpa == load_gpa.as_usize())
+                    .map_or(buffer.len(), |region| region.size);
+                fill_vm_region(load_gpa, flash_len, 0xff, self.vm.clone())
+                    .expect("Failed to initialize UEFI flash window");
+            }
             load_vm_image_from_memory(buffer, load_gpa, self.vm.clone())
                 .expect("Failed to load BIOS images");
             #[cfg(target_arch = "x86_64")]
@@ -182,6 +217,66 @@ impl ImageLoader {
             self.load_x86_multiboot_info(x86_boot::DEFAULT_BIOS_IMAGE, bios_load_gpa)?;
         }
 
+        Ok(())
+    }
+
+    #[cfg(feature = "fs")]
+    fn load_virtio_blk_disk_from_filesystem(&self) -> AxResult {
+        if self.config.kernel.image_location.as_deref() == Some("memory")
+            && let Some(vm_images) = config::get_memory_images()
+                .iter()
+                .find(|image| image.id == self.config.base.id)
+            && vm_images.disk.is_some()
+        {
+            return Ok(());
+        }
+
+        let Some(disk_path) = self.config.kernel.disk_path.as_deref() else {
+            return Ok(());
+        };
+
+        let Some(device) = self
+            .config
+            .devices
+            .emu_devices
+            .iter()
+            .find(|device| device.emu_type == EmulatedDeviceType::VirtioBlk)
+        else {
+            return Ok(());
+        };
+
+        info!(
+            "Loading virtio block disk image {} for device @{:#x}",
+            disk_path, device.base_gpa
+        );
+        let image = fs::read_image_file(disk_path)?;
+        self.vm
+            .add_virtio_blk_image(GuestPhysAddr::from(device.base_gpa), image);
+        Ok(())
+    }
+
+    fn add_virtio_blk_disk_from_memory(&self, disk: Option<&[u8]>) -> AxResult {
+        let Some(disk) = disk else {
+            return Ok(());
+        };
+
+        let Some(device) = self
+            .config
+            .devices
+            .emu_devices
+            .iter()
+            .find(|device| device.emu_type == EmulatedDeviceType::VirtioBlk)
+        else {
+            return Ok(());
+        };
+
+        info!(
+            "Loading virtio block disk image from memory for device @{:#x}, size {:#x}",
+            device.base_gpa,
+            disk.len()
+        );
+        self.vm
+            .add_virtio_blk_image(GuestPhysAddr::from(device.base_gpa), disk.to_vec());
         Ok(())
     }
 
@@ -245,6 +340,96 @@ impl ImageLoader {
         load_vm_image_from_memory(ramdisk, load_gpa, self.vm.clone())
     }
 
+    #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+    fn add_uefi_fw_cfg_from_memory(
+        &self,
+        guest_kernel: Option<&'static [u8]>,
+        initrd: Option<&'static [u8]>,
+    ) -> AxResult {
+        if self.config.kernel.boot_protocol.as_deref() != Some("uefi") {
+            return Ok(());
+        }
+
+        if self.config.kernel.image_location.as_deref() != Some("memory") {
+            return Ok(());
+        }
+
+        let Some(kernel) = guest_kernel else {
+            return Ok(());
+        };
+
+        let Some(fw_cfg) = self.config.devices.emu_devices.iter().find(|dev| {
+            dev.emu_type == EmulatedDeviceType::FwCfg
+                || (dev.emu_type == EmulatedDeviceType::Dummy && dev.name == "fw_cfg")
+        }) else {
+            return Ok(());
+        };
+
+        self.vm.add_fw_cfg_device(
+            GuestPhysAddr::from(fw_cfg.base_gpa),
+            fw_cfg.length,
+            kernel,
+            initrd,
+            self.config.kernel.cmdline.as_deref(),
+        )
+    }
+
+    #[cfg(all(
+        feature = "fs",
+        any(target_arch = "aarch64", target_arch = "loongarch64")
+    ))]
+    fn add_uefi_fw_cfg_from_filesystem(&self, guest_kernel_path: &str) -> AxResult {
+        if self.config.kernel.boot_protocol.as_deref() != Some("uefi") {
+            return Ok(());
+        }
+
+        let kernel = fs::read_image_file(guest_kernel_path)?;
+        let initrd = self
+            .config
+            .kernel
+            .ramdisk_path
+            .as_deref()
+            .map(fs::read_image_file)
+            .transpose()?;
+
+        let Some(fw_cfg) = self.config.devices.emu_devices.iter().find(|dev| {
+            dev.emu_type == EmulatedDeviceType::FwCfg
+                || (dev.emu_type == EmulatedDeviceType::Dummy && dev.name == "fw_cfg")
+        }) else {
+            return Ok(());
+        };
+
+        self.vm.add_fw_cfg_device(
+            GuestPhysAddr::from(fw_cfg.base_gpa),
+            fw_cfg.length,
+            Box::leak(kernel.into_boxed_slice()),
+            initrd.map(|image| Box::leak(image.into_boxed_slice()) as &'static [u8]),
+            self.config.kernel.cmdline.as_deref(),
+        )
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn add_uefi_vars_flash_from_memory(&self, vars: Option<&'static [u8]>) -> AxResult {
+        if self.config.kernel.boot_protocol.as_deref() != Some("uefi") {
+            return Ok(());
+        }
+
+        let Some(vars) = vars else {
+            return Ok(());
+        };
+
+        let Some(device) = self.config.devices.emu_devices.iter().find(|dev| {
+            dev.emu_type == EmulatedDeviceType::CfiFlash
+                || (dev.emu_type == EmulatedDeviceType::Dummy && dev.name == "cfi-flash")
+        }) else {
+            return Ok(());
+        };
+
+        self.vm
+            .add_cfi_flash_image(GuestPhysAddr::from(device.base_gpa), vars);
+        Ok(())
+    }
+
     #[cfg(feature = "fs")]
     fn load_ramdisk_from_filesystem(&self, ramdisk_path: &str) -> AxResult {
         let load_gpa = self
@@ -265,6 +450,21 @@ impl ImageLoader {
         );
         fs::load_vm_image(ramdisk_path, load_gpa, self.vm.clone())
     }
+}
+
+fn fill_vm_region(load_addr: GuestPhysAddr, size: usize, byte: u8, vm: VMRef) -> AxResult {
+    let image_load_regions = vm.get_image_load_region(load_addr, size)?;
+
+    for region in image_load_regions {
+        region.fill(byte);
+        crate::hal::arch::cache::dcache_range(
+            CacheOp::Clean,
+            (region.as_ptr() as usize).into(),
+            region.len(),
+        );
+    }
+
+    Ok(())
 }
 
 pub fn load_vm_image_from_memory(
@@ -356,14 +556,45 @@ pub mod fs {
     /// into the guest VM's memory space based on the VM configuration.
     pub(crate) fn load_vm_images_from_filesystem(loader: &ImageLoader) -> AxResult {
         info!("Loading VM images from filesystem");
-        // Load kernel image.
-        load_vm_image(
-            &loader.config.kernel.kernel_path,
-            loader.kernel_load_gpa,
-            loader.vm.clone(),
-        )?;
+        let is_uefi = loader.config.kernel.boot_protocol.as_deref() == Some("uefi");
+
+        if is_uefi {
+            let Some(bios_load_gpa) = loader.bios_load_gpa else {
+                return ax_err!(NotFound, "UEFI firmware load addr is missed");
+            };
+            let (firmware, firmware_size) = open_image_file(&loader.config.kernel.kernel_path)?;
+            let flash_len = loader
+                .config
+                .kernel
+                .memory_regions
+                .iter()
+                .find(|region| region.gpa == bios_load_gpa.as_usize())
+                .map_or(firmware_size, |region| region.size);
+            fill_vm_region(bios_load_gpa, flash_len, 0xff, loader.vm.clone())?;
+            load_vm_image_from_open_file(
+                firmware,
+                firmware_size,
+                &loader.config.kernel.kernel_path,
+                bios_load_gpa,
+                loader.vm.clone(),
+            )?;
+
+            #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+            if let Some(guest_kernel_path) = loader.config.kernel.bios_path.as_deref() {
+                loader.add_uefi_fw_cfg_from_filesystem(guest_kernel_path)?;
+            }
+        } else {
+            // Load kernel image.
+            load_vm_image(
+                &loader.config.kernel.kernel_path,
+                loader.kernel_load_gpa,
+                loader.vm.clone(),
+            )?;
+        }
+
         // Load BIOS image if needed.
-        if loader.config.kernel.enable_bios
+        if !is_uefi
+            && loader.config.kernel.enable_bios
             && let Some(bios_path) = &loader.config.kernel.bios_path
         {
             if let Some(bios_load_addr) = loader.bios_load_gpa {
@@ -398,7 +629,7 @@ pub mod fs {
             loader.load_x86_multiboot_info(x86_boot::DEFAULT_BIOS_IMAGE, bios_load_gpa)?;
         }
         // Load Ramdisk image if needed.
-        if let Some(ramdisk_path) = &loader.config.kernel.ramdisk_path {
+        if !is_uefi && let Some(ramdisk_path) = &loader.config.kernel.ramdisk_path {
             loader.load_ramdisk_from_filesystem(ramdisk_path)?;
         };
         // Load DTB image if needed.
@@ -425,9 +656,18 @@ pub mod fs {
         image_load_gpa: GuestPhysAddr,
         vm: VMRef,
     ) -> AxResult {
-        use std::io::{BufReader, Read};
         let (image_file, image_size) = open_image_file(image_path)?;
+        load_vm_image_from_open_file(image_file, image_size, image_path, image_load_gpa, vm)
+    }
 
+    fn load_vm_image_from_open_file(
+        image_file: File,
+        image_size: usize,
+        image_path: &str,
+        image_load_gpa: GuestPhysAddr,
+        vm: VMRef,
+    ) -> AxResult {
+        use std::io::{BufReader, Read};
         let image_load_regions = vm.get_image_load_region(image_load_gpa, image_size)?;
         let mut file = BufReader::new(image_file);
 
@@ -449,8 +689,7 @@ pub mod fs {
         Ok(())
     }
 
-    #[cfg(target_arch = "x86_64")]
-    fn read_image_file(image_path: &str) -> AxResult<Vec<u8>> {
+    pub(crate) fn read_image_file(image_path: &str) -> AxResult<Vec<u8>> {
         use std::io::{BufReader, Read};
         let (image_file, image_size) = open_image_file(image_path)?;
         let mut image = vec![0; image_size];

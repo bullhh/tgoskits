@@ -284,10 +284,13 @@ impl AppContext {
                 None
             },
         );
-        let vmconfigs = if cli.vmconfigs.is_empty() {
+        let inherit_snapshot_vmconfigs = cli.config.is_none() && cli.vmconfigs.is_empty();
+        let vmconfigs = if inherit_snapshot_vmconfigs {
             self.resolve_workspace_paths(snapshot.vmconfigs.iter())
-        } else {
+        } else if !cli.vmconfigs.is_empty() {
             self.resolve_workspace_paths(cli.vmconfigs.iter())
+        } else {
+            Vec::new()
         };
 
         let request = ResolvedAxvisorRequest {

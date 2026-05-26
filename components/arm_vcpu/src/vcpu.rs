@@ -72,6 +72,8 @@ pub struct Aarch64VCpuCreateConfig {
     pub mpidr_el1: u64,
     /// The address of the device tree blob.
     pub dtb_addr: usize,
+    /// Whether the guest should be entered like firmware after CPU reset.
+    pub firmware_boot: bool,
 }
 
 /// Configuration for setting up a new `Aarch64VCpu`
@@ -131,12 +133,16 @@ impl axvcpu::AxArchVCpu for Aarch64VCpu {
             self.run_guest()
         };
 
-        unsafe {
-            core::arch::asm!("msr daifclr, #2");
+        let trap_kind = TrapKind::try_from(exit_reson as u8).expect("Invalid TrapKind");
+        let result = self.vmexit_handler(trap_kind);
+
+        if !matches!(result, Ok(AxVCpuExitReason::ExternalInterrupt { .. })) {
+            unsafe {
+                core::arch::asm!("msr daifclr, #2");
+            }
         }
 
-        let trap_kind = TrapKind::try_from(exit_reson as u8).expect("Invalid TrapKind");
-        self.vmexit_handler(trap_kind)
+        result
     }
 
     fn bind(&mut self) -> AxResult {
@@ -164,6 +170,13 @@ impl axvcpu::AxArchVCpu for Aarch64VCpu {
 
 // Private function
 impl Aarch64VCpu {
+    pub fn mask_guest_virtual_timer(&mut self) {
+        const ENABLE: u32 = 1;
+        const IMASK: u32 = 1 << 1;
+        self.guest_system_regs.cntv_ctl_el0 =
+            (self.guest_system_regs.cntv_ctl_el0 & !ENABLE) | IMASK;
+    }
+
     fn init_hv(&mut self, config: Aarch64VCpuSetupConfig) {
         self.ctx.spsr = (SPSR_EL1::M::EL1h
             + SPSR_EL1::I::Masked

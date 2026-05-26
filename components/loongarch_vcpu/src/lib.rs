@@ -3,6 +3,7 @@
 
 mod context_frame;
 mod exception;
+mod mmio;
 mod pcpu;
 mod registers;
 mod vcpu;

@@ -33,14 +33,22 @@ pub(super) async fn qemu(axvisor: &mut Axvisor, args: super::ArgsQemu) -> anyhow
             rootfs,
         )
     });
+    let vmconfigs = rootfs_vmconfigs(&request, &cargo)?;
     ensure_qemu_rootfs_ready(
         &request,
         axvisor.app.workspace_root(),
+        &vmconfigs,
         explicit_rootfs.as_deref(),
     )
     .await?;
-    let qemu =
-        load_patched_qemu_config(axvisor, &request, &cargo, explicit_rootfs.as_deref()).await?;
+    let qemu = load_patched_qemu_config(
+        axvisor,
+        &request,
+        &cargo,
+        &vmconfigs,
+        explicit_rootfs.as_deref(),
+    )
+    .await?;
     axvisor
         .app
         .qemu(cargo, request.build_info_path, Some(qemu))
@@ -51,6 +59,7 @@ pub(super) async fn load_patched_qemu_config(
     axvisor: &mut Axvisor,
     request: &ResolvedAxvisorRequest,
     cargo: &Cargo,
+    vmconfigs: &[PathBuf],
     explicit_rootfs: Option<&Path>,
 ) -> anyhow::Result<QemuConfig> {
     let config_path = request.qemu_config.clone().unwrap_or_else(|| {
@@ -65,18 +74,45 @@ pub(super) async fn load_patched_qemu_config(
         &mut qemu,
         request,
         axvisor.app.workspace_root(),
+        vmconfigs,
         explicit_rootfs,
     )?;
     Ok(qemu)
+}
+
+fn rootfs_vmconfigs(
+    request: &ResolvedAxvisorRequest,
+    cargo: &Cargo,
+) -> anyhow::Result<Vec<PathBuf>> {
+    if !request.vmconfigs.is_empty() {
+        return Ok(request.vmconfigs.clone());
+    }
+
+    let Some(value) = cargo.env.get("AXVISOR_VM_CONFIGS") else {
+        return Ok(Vec::new());
+    };
+
+    std::env::split_paths(value)
+        .map(|path| {
+            if path.is_absolute() {
+                Ok(path)
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(path))
+                    .map_err(|err| anyhow!("failed to resolve vm config path `{value}`: {err}"))
+            }
+        })
+        .collect()
 }
 
 /// Ensures the managed rootfs required by an Axvisor QEMU run is available.
 pub(crate) async fn ensure_qemu_rootfs_ready(
     request: &ResolvedAxvisorRequest,
     workspace_root: &Path,
+    vmconfigs: &[PathBuf],
     explicit_rootfs: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let rootfs_path = managed_rootfs_path(request, workspace_root, explicit_rootfs)?;
+    let rootfs_path = managed_rootfs_path(request, workspace_root, vmconfigs, explicit_rootfs)?;
     rootfs::store::ensure_optional_managed_rootfs(
         workspace_root,
         &request.arch,
@@ -90,9 +126,10 @@ pub(crate) fn patch_qemu_rootfs(
     config: &mut QemuConfig,
     request: &ResolvedAxvisorRequest,
     workspace_root: &Path,
+    vmconfigs: &[PathBuf],
     explicit_rootfs: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let rootfs_path = qemu_rootfs_path(request, workspace_root, explicit_rootfs)?;
+    let rootfs_path = qemu_rootfs_path(request, workspace_root, vmconfigs, explicit_rootfs)?;
     patch_qemu_rootfs_path(config, &rootfs_path);
     Ok(())
 }
@@ -101,13 +138,14 @@ pub(crate) fn patch_qemu_rootfs(
 pub(crate) fn qemu_rootfs_path(
     request: &ResolvedAxvisorRequest,
     workspace_root: &Path,
+    vmconfigs: &[PathBuf],
     explicit_rootfs: Option<&Path>,
 ) -> anyhow::Result<PathBuf> {
     if let Some(explicit) = explicit_rootfs {
         return Ok(explicit.to_path_buf());
     }
 
-    infer_rootfs_path(&request.vmconfigs)?
+    infer_rootfs_path(vmconfigs)?
         .map(Ok)
         .unwrap_or_else(|| rootfs::store::default_rootfs_path(workspace_root, &request.arch))
 }
@@ -117,7 +155,7 @@ pub(crate) fn patch_qemu_rootfs_path(config: &mut QemuConfig, rootfs_path: &Path
     rootfs::qemu::patch_rootfs(
         config,
         rootfs_path,
-        rootfs::qemu::RootfsPatchMode::ReplaceDriveOnly,
+        rootfs::qemu::RootfsPatchMode::EnsureDiskBootNet,
     );
 }
 
@@ -125,6 +163,7 @@ pub(crate) fn patch_qemu_rootfs_path(config: &mut QemuConfig, rootfs_path: &Path
 pub(crate) fn managed_rootfs_path(
     request: &ResolvedAxvisorRequest,
     workspace_root: &Path,
+    vmconfigs: &[PathBuf],
     explicit_rootfs: Option<&Path>,
 ) -> anyhow::Result<Option<PathBuf>> {
     if let Some(explicit_rootfs) = explicit_rootfs {
@@ -134,7 +173,7 @@ pub(crate) fn managed_rootfs_path(
         return Ok(None);
     }
 
-    if infer_rootfs_path(&request.vmconfigs)?.is_none() {
+    if infer_rootfs_path(vmconfigs)?.is_none() {
         return Ok(Some(rootfs::store::default_rootfs_path(
             workspace_root,
             &request.arch,
@@ -144,25 +183,31 @@ pub(crate) fn managed_rootfs_path(
     Ok(None)
 }
 
-/// Infers a rootfs image path from VM config files by looking next to the
-/// configured guest kernel image.
+/// Infers a rootfs image path from VM config files.
 pub(crate) fn infer_rootfs_path(vmconfigs: &[PathBuf]) -> anyhow::Result<Option<PathBuf>> {
     for vmconfig in vmconfigs {
         let content = fs::read_to_string(vmconfig)
             .map_err(|e| anyhow!("failed to read vm config {}: {e}", vmconfig.display()))?;
         let value: toml::Value = toml::from_str(&content)
             .map_err(|e| anyhow!("failed to parse vm config {}: {e}", vmconfig.display()))?;
-        let Some(kernel_path) = value
-            .get("kernel")
-            .and_then(|kernel| kernel.get("kernel_path"))
-            .and_then(|path| path.as_str())
-        else {
+        let Some(kernel) = value.get("kernel") else {
             continue;
         };
-        let rootfs_path = Path::new(kernel_path)
-            .parent()
-            .map(|dir| dir.join("rootfs.img"));
-        if let Some(rootfs_path) = rootfs_path
+
+        if let Some(rootfs_path) = kernel
+            .get("disk_path")
+            .and_then(|path| path.as_str())
+            .map(PathBuf::from)
+            && rootfs_path.exists()
+        {
+            return Ok(Some(rootfs_path));
+        }
+
+        if let Some(rootfs_path) = kernel
+            .get("kernel_path")
+            .and_then(|path| path.as_str())
+            .and_then(|kernel_path| Path::new(kernel_path).parent())
+            .map(|dir| dir.join("rootfs.img"))
             && rootfs_path.exists()
         {
             return Ok(Some(rootfs_path));
@@ -219,6 +264,30 @@ kernel_path = "{}"
     }
 
     #[test]
+    fn infer_rootfs_path_prefers_vmconfig_disk_path() {
+        let root = tempdir().unwrap();
+        let image_dir = root.path().join("image");
+        fs::create_dir_all(&image_dir).unwrap();
+        let rootfs_path = image_dir.join("uefi-rootfs.img");
+        fs::write(&rootfs_path, b"rootfs").unwrap();
+        let vmconfig = root.path().join("vm.toml");
+        fs::write(
+            &vmconfig,
+            format!(
+                r#"
+[kernel]
+kernel_path = "/firmware/edk2-aarch64-code.fd"
+disk_path = "{}"
+"#,
+                rootfs_path.display()
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(infer_rootfs_path(&[vmconfig]).unwrap(), Some(rootfs_path));
+    }
+
+    #[test]
     fn patch_qemu_rootfs_overrides_rootfs_when_vmconfig_provides_one() {
         let root = tempdir().unwrap();
         let image_dir = root.path().join("image");
@@ -239,23 +308,33 @@ kernel_path = "{}"
         .unwrap();
 
         let mut qemu = QemuConfig {
-            args: vec!["id=disk0,if=none,format=raw,file=/old/tmp/rootfs.img".to_string()],
+            args: vec![
+                "-drive".to_string(),
+                "id=disk0,if=none,format=raw,file=/old/tmp/rootfs.img".to_string(),
+            ],
             ..Default::default()
         };
         patch_qemu_rootfs(
             &mut qemu,
-            &request(root.path(), vec![vmconfig]),
+            &request(root.path(), vec![vmconfig.clone()]),
             root.path(),
+            &[vmconfig],
             None,
         )
         .unwrap();
 
         assert_eq!(
             qemu.args,
-            vec![format!(
-                "id=disk0,if=none,format=raw,file={}",
-                rootfs_path.display()
-            )]
+            vec![
+                "-drive".to_string(),
+                format!("id=disk0,if=none,format=raw,file={}", rootfs_path.display()),
+                "-device".to_string(),
+                "virtio-blk-pci,drive=disk0".to_string(),
+                "-device".to_string(),
+                "virtio-net-pci,netdev=net0".to_string(),
+                "-netdev".to_string(),
+                "user,id=net0".to_string(),
+            ]
         );
     }
 
@@ -263,20 +342,39 @@ kernel_path = "{}"
     fn patch_qemu_rootfs_uses_unified_rootfs_by_default() {
         let root = tempdir().unwrap();
         let mut qemu = QemuConfig {
-            args: vec!["id=disk0,if=none,format=raw,file=/old/tmp/rootfs.img".to_string()],
+            args: vec![
+                "-drive".to_string(),
+                "id=disk0,if=none,format=raw,file=/old/tmp/rootfs.img".to_string(),
+            ],
             ..Default::default()
         };
 
-        patch_qemu_rootfs(&mut qemu, &request(root.path(), vec![]), root.path(), None).unwrap();
+        patch_qemu_rootfs(
+            &mut qemu,
+            &request(root.path(), vec![]),
+            root.path(),
+            &[],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(
             qemu.args,
-            vec![format!(
-                "id=disk0,if=none,format=raw,file={}",
-                root.path()
-                    .join("tmp/axbuild/rootfs/rootfs-aarch64-alpine.img")
-                    .display()
-            )]
+            vec![
+                "-drive".to_string(),
+                format!(
+                    "id=disk0,if=none,format=raw,file={}",
+                    root.path()
+                        .join("tmp/axbuild/rootfs/rootfs-aarch64-alpine.img")
+                        .display()
+                ),
+                "-device".to_string(),
+                "virtio-blk-pci,drive=disk0".to_string(),
+                "-device".to_string(),
+                "virtio-net-pci,netdev=net0".to_string(),
+                "-netdev".to_string(),
+                "user,id=net0".to_string(),
+            ]
         );
     }
 
@@ -293,7 +391,14 @@ kernel_path = "{}"
             ..Default::default()
         };
 
-        patch_qemu_rootfs(&mut qemu, &request(root.path(), vec![]), root.path(), None).unwrap();
+        patch_qemu_rootfs(
+            &mut qemu,
+            &request(root.path(), vec![]),
+            root.path(),
+            &[],
+            None,
+        )
+        .unwrap();
 
         assert_eq!(
             qemu.args,
@@ -309,6 +414,10 @@ kernel_path = "{}"
                 ),
                 "-append".to_string(),
                 "root=/dev/vda rw init=/bin/sh".to_string(),
+                "-device".to_string(),
+                "virtio-net-pci,netdev=net0".to_string(),
+                "-netdev".to_string(),
+                "user,id=net0".to_string(),
             ]
         );
     }
@@ -327,7 +436,13 @@ kernel_path = "/tmp/qemu-aarch64"
         .unwrap();
 
         assert_eq!(
-            managed_rootfs_path(&request(root.path(), vec![vmconfig]), root.path(), None).unwrap(),
+            managed_rootfs_path(
+                &request(root.path(), vec![vmconfig.clone()]),
+                root.path(),
+                &[vmconfig],
+                None,
+            )
+            .unwrap(),
             Some(
                 root.path()
                     .join("tmp/axbuild/rootfs/rootfs-aarch64-alpine.img")
@@ -355,7 +470,13 @@ kernel_path = "{}"
         .unwrap();
 
         assert_eq!(
-            managed_rootfs_path(&request(root.path(), vec![vmconfig]), root.path(), None).unwrap(),
+            managed_rootfs_path(
+                &request(root.path(), vec![vmconfig.clone()]),
+                root.path(),
+                &[vmconfig],
+                None,
+            )
+            .unwrap(),
             None
         );
     }
@@ -371,6 +492,7 @@ kernel_path = "{}"
             managed_rootfs_path(
                 &request(root.path(), vec![]),
                 root.path(),
+                &[],
                 Some(explicit.as_path())
             )
             .unwrap(),

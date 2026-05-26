@@ -34,29 +34,30 @@
     st.d    $r30, $sp, 240
     st.d    $r31, $sp, 248
 
-    gcsrrd  $t0, 0x6
+    csrrd   $t0, 0x6
     st.d    $t0, $sp, 256
     gcsrrd  $t0, 0x0
     st.d    $t0, $sp, 264
     gcsrrd  $t0, 0x1
     st.d    $t0, $sp, 272
-    gcsrrd  $t0, 0x5
+    gcsrrd  $t0, 0x2
     st.d    $t0, $sp, 280
+    gcsrrd  $t0, 0x5
+    st.d    $t0, $sp, 288
 .endm
 
 .macro RESTORE_GUEST_REGS
-    ld.d    $t0, $sp, 256
-    gcsrwr  $t0, 0x6
     ld.d    $t0, $sp, 264
     gcsrwr  $t0, 0x0
     ld.d    $t0, $sp, 272
     gcsrwr  $t0, 0x1
     ld.d    $t0, $sp, 280
+    gcsrwr  $t0, 0x2
+    ld.d    $t0, $sp, 288
     gcsrwr  $t0, 0x5
 
     ld.d    $r1, $sp, 8
     ld.d    $r2, $sp, 16
-    ld.d    $r3, $sp, 24
     ld.d    $r4, $sp, 32
     ld.d    $r5, $sp, 40
     ld.d    $r6, $sp, 48
@@ -65,8 +66,6 @@
     ld.d    $r9, $sp, 72
     ld.d    $r10, $sp, 80
     ld.d    $r11, $sp, 88
-    ld.d    $r12, $sp, 96
-    ld.d    $r13, $sp, 104
     ld.d    $r14, $sp, 112
     ld.d    $r15, $sp, 120
     ld.d    $r16, $sp, 128
@@ -91,9 +90,29 @@
 .global _run_guest
 _run_guest:
     move    $t1, $ra
-    csrwr   $a0, 0x33
     move    $sp, $a0
+    move    $t0, $a0
+    csrwr   $t0, 0x33
+    csrrd   $t0, 0xc
+    csrwr   $t0, 0x35
+    la.abs  $t0, _exception_vectors
+    csrwr   $t0, 0xc
     RESTORE_GUEST_REGS
+    ld.d    $t0, $sp, 256
+    csrwr   $t0, 0x6
+    ld.d    $t0, $sp, 272
+    csrwr   $t0, 0x1
+    ld.d    $t0, $sp, 96
+    csrwr   $t0, 0x30
+    ld.d    $t0, $sp, 104
+    csrwr   $t0, 0x31
+    ld.d    $t0, $sp, 24
+    csrwr   $t0, 0x32
+    li.d    $t0, 0x2
+    csrwr   $t0, 0x50
+    csrrd   $sp, 0x32
+    csrrd   $t1, 0x31
+    csrrd   $t0, 0x30
     ertn
     jr      $t1
 
@@ -106,7 +125,7 @@ _guest_exit:
 .global _exception_vectors
 _exception_vectors:
     .org 0x0
-    b       _irq_handler_vector
+    b       _sync_handler_vector
     .org 0x80
     b       _sync_handler_vector
     .org 0x100
@@ -159,19 +178,28 @@ _exception_vectors:
     b       _sync_handler_vector
 
 _irq_handler_vector:
+    csrwr   $sp, 0x34
     csrrd   $sp, 0x33
     SAVE_GUEST_REGS
+    csrrd   $t0, 0x34
+    st.d    $t0, $sp, 24
     li.d    $a0, 1
     b       _guest_exit
 
 _sync_handler_vector:
+    csrwr   $sp, 0x34
     csrrd   $sp, 0x33
     SAVE_GUEST_REGS
+    csrrd   $t0, 0x34
+    st.d    $t0, $sp, 24
     li.d    $a0, 0
     b       _guest_exit
 
 _hvc_handler_vector:
+    csrwr   $sp, 0x34
     csrrd   $sp, 0x33
     SAVE_GUEST_REGS
+    csrrd   $t0, 0x34
+    st.d    $t0, $sp, 24
     li.d    $a0, 0
     b       _guest_exit

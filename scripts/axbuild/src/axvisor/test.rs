@@ -356,8 +356,13 @@ impl Axvisor {
         // Phase 1: Build all build groups first so compilation errors surface
         // before any QEMU time is spent.
         for build_group in &build_groups {
-            rootfs::ensure_qemu_rootfs_ready(&build_group.request, self.app.workspace_root(), None)
-                .await?;
+            rootfs::ensure_qemu_rootfs_ready(
+                &build_group.request,
+                self.app.workspace_root(),
+                &build_group.request.vmconfigs,
+                None,
+            )
+            .await?;
             self.app
                 .build(
                     build_group.cargo.clone(),
@@ -658,7 +663,8 @@ impl Axvisor {
         );
         test_qemu::apply_timeout_scale(&mut qemu);
 
-        let rootfs_path = rootfs::qemu_rootfs_path(request, self.app.workspace_root(), None)?;
+        let rootfs_path =
+            rootfs::qemu_rootfs_path(request, self.app.workspace_root(), &request.vmconfigs, None)?;
         let prepared_assets = test_case::prepare_case_assets(
             self.app.workspace_root(),
             &request.arch,

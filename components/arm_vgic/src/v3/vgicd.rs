@@ -97,6 +97,26 @@ impl VGicD {
             );
         }
     }
+
+    /// Sets a guest SPI pending through the backing physical distributor.
+    pub fn set_pending_irq(&self, irq: u32) -> AxResult {
+        Self::set_host_pending_irq(self.host_gicd_addr, irq)
+    }
+
+    /// Sets a pending bit in the given host GICD.
+    pub fn set_host_pending_irq(host_gicd_addr: HostPhysAddr, irq: u32) -> AxResult {
+        if irq >= MAX_IRQ_V3 as u32 {
+            panic!("IRQ {} is out of range for VGicD", irq);
+        }
+        if !Self::irq_is_spi(irq) {
+            debug!("Ignoring pending request for non-SPI IRQ {irq}");
+            return Ok(());
+        }
+
+        let reg_offset = GICD_ISPENDR + ((irq as usize / 32) * 4);
+        let bit = 1_usize << (irq as usize % 32);
+        perform_mmio_write(host_gicd_addr + reg_offset, AccessWidth::Dword, bit)
+    }
 }
 
 impl BaseDeviceOps<GuestPhysAddrRange> for VGicD {
@@ -265,6 +285,11 @@ impl VGicD {
     /// Checks if an IRQ is a Shared Peripheral Interrupt (SPI).
     pub fn is_irq_spi(&self, irq: u32) -> bool {
         // Check if the IRQ is a Shared Peripheral Interrupt (SPI)
+        Self::irq_is_spi(irq)
+    }
+
+    /// Checks if an IRQ number is a Shared Peripheral Interrupt (SPI).
+    pub fn irq_is_spi(irq: u32) -> bool {
         (16..1020).contains(&irq)
     }
 

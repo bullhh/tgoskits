@@ -73,12 +73,14 @@ pub fn get_vm_config_template(params: VmTemplateParams) -> AxVMCrateConfig {
             kernel_load_addr: params.kernel_load_addr,
             enable_bios: false,
             bios_path: None, // BIOS not used in most configurations
+            uefi_vars_path: None,
             bios_load_addr: None,
             dtb_path: None, // Device tree not specified by default
             dtb_load_addr: None,
             ramdisk_path: None, // No initial ramdisk by default
             ramdisk_load_addr: None,
             image_location: Some(params.image_location),
+            boot_protocol: None,
             cmdline: params.cmdline, // Optional kernel command line
             disk_path: None,         // No disk image by default
             memory_regions: vec![],  // Memory regions to be defined per architecture

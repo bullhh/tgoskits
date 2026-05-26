@@ -26,9 +26,19 @@ extern crate alloc;
 #[macro_use]
 extern crate log;
 
+mod cfi_flash;
 mod config;
 mod device;
+mod fw_cfg;
+mod loongarch_pch_pic;
+mod pl031;
+mod virtio_blk;
 
+pub use cfi_flash::CfiFlash;
 pub use config::AxVmDeviceConfig;
 pub use device::AxVmDevices;
+pub use fw_cfg::{FwCfg, FwCfgPlatformConfig, FwCfgRamRegion};
+pub use loongarch_pch_pic::LoongArchPchPic;
+pub use pl031::Pl031;
+pub use virtio_blk::{VirtioBlk, VirtioDmaOps, VirtioIrqOps};
 // pub use virtio_dev::*;

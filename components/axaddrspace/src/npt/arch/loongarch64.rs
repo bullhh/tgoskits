@@ -171,11 +171,12 @@ impl PagingMetaData for LoongArchPagingMetaDataL3 {
             let gstat: usize;
             asm!("csrrd {}, 0x50", out(reg) gstat);
             let gid = (gstat >> 16) & 0xff;
+            let guest_info = gid << 16;
 
             if let Some(vaddr) = vaddr {
-                asm!("invtlb 0x7, {0}, {1}", in(reg) gid, in(reg) vaddr.as_usize());
+                asm!("invtlb 0xd, {0}, {1}", in(reg) guest_info, in(reg) vaddr.as_usize());
             } else {
-                asm!("invtlb 0x6, {0}, $r0", in(reg) gid);
+                asm!("invtlb 0x9, {0}, $r0", in(reg) guest_info);
             }
             asm!("dbar 0");
         }

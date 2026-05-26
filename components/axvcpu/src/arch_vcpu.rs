@@ -78,6 +78,15 @@ pub trait AxArchVCpu: Sized {
     /// Sets the value of a general-purpose register.
     fn set_gpr(&mut self, reg: usize, val: usize);
 
+    /// Decodes the last architecture-specific memory fault as MMIO when possible.
+    fn decode_mmio_fault(
+        &mut self,
+        _fault_addr: GuestPhysAddr,
+        _access_flags: axaddrspace::MappingFlags,
+    ) -> Option<AxVCpuExitReason> {
+        None
+    }
+
     /// Inject an interrupt to the VCpu.
     ///
     /// It's guaranteed (for implementors, and required for callers) that this function is called

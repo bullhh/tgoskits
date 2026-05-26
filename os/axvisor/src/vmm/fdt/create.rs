@@ -26,7 +26,7 @@ use ax_memory_addr::MemoryAddr;
 use axaddrspace::GuestPhysAddr;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
 use axvm::VMMemoryRegion;
-use axvm::config::AxVMCrateConfig;
+use axvm::config::{AxVMCrateConfig, VmMemMappingType};
 use fdt_parser::{Fdt, Node};
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -308,13 +308,17 @@ fn add_memory_node(
     }
 
     let mut new_value: Vec<u32> = Vec::new();
-    for (mem, _cfg) in new_memory.iter().take(configured_region_count).zip(
-        crate_config
-            .kernel
-            .memory_regions
-            .iter()
-            .take(configured_region_count),
-    ) {
+    let guest_memory = new_memory
+        .iter()
+        .zip(crate_config.kernel.memory_regions.iter())
+        .take(configured_region_count)
+        .filter(|(_, cfg)| {
+            cfg.map_type != VmMemMappingType::MapReserved
+                && cfg.gpa != crate_config.kernel.kernel_load_addr
+        })
+        .max_by_key(|(mem, _)| mem.size());
+
+    if let Some((mem, _)) = guest_memory {
         let gpa = mem.gpa.as_usize() as u64;
         let size = mem.size() as u64;
         new_value.push((gpa >> 32) as u32);
@@ -392,6 +396,20 @@ pub fn update_fdt(
     vm: VMRef,
     crate_config: &AxVMCrateConfig,
 ) {
+    if crate_config.kernel.boot_protocol.as_deref() == Some("uefi") {
+        let fdt_bytes = unsafe { core::slice::from_raw_parts(fdt_src.as_ptr(), dtb_size) };
+        let fdt = Fdt::from_bytes(fdt_bytes)
+            .map_err(|e| format!("Failed to parse FDT: {e:#?}"))
+            .expect("Failed to parse FDT");
+        let new_fdt_bytes =
+            patch_uefi_guest_fdt_for_runtime(&fdt, &vm.memory_regions(), crate_config);
+        let dest_addr = vm
+            .with_config(|config| config.image_config.dtb_load_gpa)
+            .expect("UEFI guest DTB load address is required");
+        load_vm_image_from_memory(&new_fdt_bytes, dest_addr, vm).expect("Failed to load VM images");
+        return;
+    }
+
     let mut new_fdt = FdtWriter::new().unwrap();
     let mut previous_node_level = 0;
     let mut node_stack: Vec<FdtWriterNode> = Vec::new();
@@ -498,7 +516,7 @@ pub fn update_fdt(
 
     // crate::vmm::fdt::print::print_guest_fdt(new_fdt_bytes.as_slice());
     let vm_clone = vm.clone();
-    let dest_addr = calculate_dtb_load_addr(vm, new_fdt_bytes.len());
+    let dest_addr = calculate_dtb_load_addr(vm, new_fdt_bytes.len(), crate_config);
     debug!(
         "New FDT will be loaded at {:x}, size: 0x{:x}",
         dest_addr,
@@ -507,6 +525,57 @@ pub fn update_fdt(
     // Load the updated FDT into VM
     load_vm_image_from_memory(&new_fdt_bytes, dest_addr, vm_clone)
         .expect("Failed to load VM images");
+}
+
+#[cfg(target_arch = "aarch64")]
+fn patch_uefi_guest_fdt_for_runtime(
+    fdt: &Fdt,
+    memory_regions: &[VMMemoryRegion],
+    crate_config: &AxVMCrateConfig,
+) -> Vec<u8> {
+    let mut new_fdt = FdtWriter::new().unwrap();
+    let mut previous_node_level = 0;
+    let mut node_stack: Vec<FdtWriterNode> = Vec::new();
+
+    for node in fdt.all_nodes() {
+        if node.name().starts_with("memory") {
+            continue;
+        }
+
+        if node.name() == "/" {
+            node_stack.push(new_fdt.begin_node("").unwrap());
+        } else {
+            handle_node_level_change(
+                &mut new_fdt,
+                &mut node_stack,
+                node.level,
+                previous_node_level,
+            );
+            node_stack.push(new_fdt.begin_node(node.name()).unwrap());
+        }
+
+        previous_node_level = node.level;
+
+        for prop in node.propertys() {
+            new_fdt.property(prop.name, prop.raw_value()).unwrap();
+        }
+    }
+
+    while node_stack.len() > 1 {
+        let node = node_stack.pop().unwrap();
+        new_fdt.end_node(node).unwrap();
+    }
+
+    assert_eq!(node_stack.len(), 1);
+
+    let memory_node = new_fdt.begin_node("memory").unwrap();
+    add_memory_node(memory_regions, crate_config, &mut new_fdt);
+    new_fdt.end_node(memory_node).unwrap();
+
+    let root = node_stack.pop().unwrap();
+    new_fdt.end_node(root).unwrap();
+
+    new_fdt.finish().unwrap()
 }
 
 #[cfg(target_arch = "riscv64")]
@@ -528,7 +597,7 @@ pub fn update_fdt(
     let new_fdt_bytes =
         patch_guest_fdt_for_runtime(&fdt, &vm.memory_regions(), crate_config, &host_fdt);
     // Recompute the DTB load address from the runtime memory layout.
-    let dest_addr = calculate_dtb_load_addr(vm.clone(), new_fdt_bytes.len());
+    let dest_addr = calculate_dtb_load_addr(vm.clone(), new_fdt_bytes.len(), crate_config);
 
     load_vm_image_from_memory(&new_fdt_bytes, dest_addr, vm).expect("Failed to load VM images");
 }
@@ -581,14 +650,30 @@ mod tests {
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-pub(crate) fn calculate_dtb_load_addr(vm: VMRef, fdt_size: usize) -> GuestPhysAddr {
+pub(crate) fn calculate_dtb_load_addr(
+    vm: VMRef,
+    fdt_size: usize,
+    crate_config: &AxVMCrateConfig,
+) -> GuestPhysAddr {
     const MB: usize = 1024 * 1024;
 
     // Get main memory from VM memory regions outside the closure
     let main_memory = vm
         .memory_regions()
-        .first()
-        .cloned()
+        .iter()
+        .zip(crate_config.kernel.memory_regions.iter())
+        .filter(|(_, config)| {
+            config.map_type != VmMemMappingType::MapReserved
+                && config.gpa != crate_config.kernel.kernel_load_addr
+        })
+        .max_by_key(|(region, _)| region.size())
+        .map(|(region, _)| region.clone())
+        .or_else(|| {
+            vm.memory_regions()
+                .iter()
+                .max_by_key(|region| region.size())
+                .cloned()
+        })
         .expect("VM must have at least one memory region");
 
     vm.with_config(|config| {

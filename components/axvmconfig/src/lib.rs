@@ -131,6 +131,14 @@ pub enum EmulatedDeviceType {
     InterruptController = 0x1,
     /// Console (serial) device.
     Console             = 0x2,
+    /// QEMU fw_cfg MMIO device.
+    FwCfg               = 0x3,
+    /// LoongArch QEMU virt-compatible LS7A PCH PIC device.
+    LoongArchPchPic     = 0x4,
+    /// ARM PL031 real-time clock MMIO device.
+    ArmPl031Rtc         = 0x5,
+    /// CFI NOR flash MMIO device.
+    CfiFlash            = 0x6,
     /// An emulated device that provides Inter-VM Communication (IVC) channel.
     ///
     /// This device is used for communication between different VMs,
@@ -175,6 +183,10 @@ impl Display for EmulatedDeviceType {
         match self {
             EmulatedDeviceType::Console => write!(f, "console"),
             EmulatedDeviceType::InterruptController => write!(f, "interrupt controller"),
+            EmulatedDeviceType::FwCfg => write!(f, "fw_cfg"),
+            EmulatedDeviceType::LoongArchPchPic => write!(f, "loongarch pch pic"),
+            EmulatedDeviceType::ArmPl031Rtc => write!(f, "arm pl031 rtc"),
+            EmulatedDeviceType::CfiFlash => write!(f, "cfi flash"),
             EmulatedDeviceType::GPPTRedistributor => {
                 write!(f, "gic partial passthrough redistributor")
             }
@@ -217,6 +229,9 @@ impl EmulatedDeviceType {
             0x0 => EmulatedDeviceType::Dummy,
             0x1 => EmulatedDeviceType::InterruptController,
             0x2 => EmulatedDeviceType::Console,
+            0x3 => EmulatedDeviceType::FwCfg,
+            0x4 => EmulatedDeviceType::LoongArchPchPic,
+            0x5 => EmulatedDeviceType::ArmPl031Rtc,
             0xA => EmulatedDeviceType::IVCChannel,
             0x20 => EmulatedDeviceType::GPPTRedistributor,
             0x21 => EmulatedDeviceType::GPPTDistributor,
@@ -335,6 +350,8 @@ pub struct VMKernelConfig {
     pub enable_bios: bool,
     /// The file path of the BIOS image, `None` if not used.
     pub bios_path: Option<String>,
+    /// The file path of the UEFI variable-store flash image, `None` if not used.
+    pub uefi_vars_path: Option<String>,
     /// The load address of the BIOS image, `None` if not used.
     pub bios_load_addr: Option<usize>,
     /// The file path of the device tree blob (DTB), `None` if not used.
@@ -347,6 +364,9 @@ pub struct VMKernelConfig {
     pub ramdisk_load_addr: Option<usize>,
     /// The location of the image, default is 'fs'.
     pub image_location: Option<String>,
+    /// The guest boot protocol, for example "linux" or "uefi".
+    #[serde(default)]
+    pub boot_protocol: Option<String>,
     /// The command line of the kernel.
     pub cmdline: Option<String>,
     /// The path of the disk image.

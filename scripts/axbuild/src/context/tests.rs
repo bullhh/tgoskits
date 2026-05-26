@@ -634,6 +634,55 @@ uboot_config = "configs/uboot.toml"
 }
 
 #[test]
+fn prepare_axvisor_request_cli_config_drops_stale_snapshot_vmconfigs() {
+    let root = tempdir().unwrap();
+    write_snapshot_text(
+        root.path(),
+        AXVISOR_SNAPSHOT_FILE,
+        r#"
+config = "os/axvisor/.build.toml"
+arch = "aarch64"
+target = "aarch64-unknown-none-softfloat"
+vmconfigs = ["tmp/stale-vm.toml"]
+"#,
+    )
+    .unwrap();
+
+    let app = test_app_context(root.path());
+    let config = root.path().join("custom-build.toml");
+    std::fs::write(
+        &config,
+        r#"
+env = {}
+features = []
+log = "Info"
+target = "aarch64-unknown-none-softfloat"
+vm_configs = ["os/axvisor/configs/vms/uefi-aarch64-qemu-smp1.toml"]
+"#,
+    )
+    .unwrap();
+
+    let (request, snapshot) = prepare_axvisor_request(
+        &app,
+        AxvisorCliArgs {
+            config: Some(config.clone()),
+            arch: None,
+            target: None,
+            plat_dyn: None,
+            smp: None,
+            debug: false,
+            vmconfigs: vec![],
+        },
+        None,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(request.vmconfigs, Vec::<PathBuf>::new());
+    assert_eq!(snapshot.vmconfigs, Vec::<PathBuf>::new());
+}
+
+#[test]
 fn prepare_axvisor_request_resolves_target_from_arch() {
     let root = tempdir().unwrap();
     let app = test_app_context(root.path());

@@ -39,7 +39,6 @@ use crate::{
 };
 
 const KERNEL_STACK_SIZE: usize = 0x40000; // 256 KiB
-
 /// A global static BTreeMap that holds the wait queues for VCpus
 /// associated with their respective VMs, identified by their VM IDs.
 ///
@@ -483,6 +482,17 @@ fn vcpu_run() {
                     debug!("VM[{vm_id}] run VCpu[{vcpu_id}] get irq {vector}");
 
                     // TODO: maybe move this irq dispatcher to lower layer to accelerate the interrupt handling
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        const ARM_GUEST_VIRTUAL_TIMER_IRQ: u64 = 27;
+                        if vector == ARM_GUEST_VIRTUAL_TIMER_IRQ {
+                            vcpu.get_arch_vcpu().mask_guest_virtual_timer();
+                            vcpu.inject_interrupt(vector as usize).unwrap();
+                        } else {
+                            ax_hal::trap::irq_handler(vector as usize);
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
                     ax_hal::trap::irq_handler(vector as usize);
                     super::timer::check_events();
                     #[cfg(target_arch = "riscv64")]
@@ -560,6 +570,12 @@ fn vcpu_run() {
                         )
                         .unwrap();
                     }
+                }
+                AxVCpuExitReason::NestedPageFault { addr, access_flags } => {
+                    warn!(
+                        "VM[{vm_id}] run VCpu[{vcpu_id}] unhandled nested page fault at {addr:?}, \
+                         access {access_flags:?}"
+                    );
                 }
                 e => {
                     warn!("VM[{vm_id}] run VCpu[{vcpu_id}] unhandled vmexit: {e:?}");

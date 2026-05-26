@@ -79,6 +79,7 @@ where
     let token = TOKEN.fetch_add(1, Ordering::Release);
     let event = VmmTimerEvent::new(token, handler);
     timers.set(TimeValue::from_nanos(deadline), event);
+    ax_hal::time::set_oneshot_timer(deadline);
     token
 }
 

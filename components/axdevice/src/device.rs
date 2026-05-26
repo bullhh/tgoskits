@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{format, sync::Arc, vec::Vec};
 use core::ops::Range;
 
 #[cfg(target_arch = "aarch64")]
@@ -25,7 +25,9 @@ use axaddrspace::{
     GuestPhysAddr, GuestPhysAddrRange,
     device::{AccessWidth, DeviceAddrRange, Port, PortRange, SysRegAddr, SysRegAddrRange},
 };
-use axdevice_base::{BaseDeviceOps, BaseMmioDeviceOps, BasePortDeviceOps, BaseSysRegDeviceOps};
+use axdevice_base::{
+    BaseDeviceOps, BaseMmioDeviceOps, BasePortDeviceOps, BaseSysRegDeviceOps, map_device_of_type,
+};
 use axvmconfig::{EmulatedDeviceConfig, EmulatedDeviceType};
 use range_alloc_arceos::RangeAllocator;
 #[cfg(target_arch = "riscv64")]
@@ -33,6 +35,20 @@ use riscv_vplic::VPlicGlobal;
 use spin::Mutex;
 
 use crate::AxVmDeviceConfig;
+#[cfg(target_arch = "aarch64")]
+use crate::VirtioIrqOps;
+
+#[cfg(target_arch = "aarch64")]
+struct GpptVirtioIrq {
+    host_gicd_addr: PhysAddr,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl VirtioIrqOps for GpptVirtioIrq {
+    fn set_irq_pending(&self, irq: usize) -> AxResult {
+        arm_vgic::v3::vgicd::VGicD::set_host_pending_irq(self.host_gicd_addr, irq as u32)
+    }
+}
 
 /// A set of emulated device types that can be accessed by a specific address range type.
 pub struct AxEmuDevices<R: DeviceAddrRange> {
@@ -142,6 +158,54 @@ impl AxVmDevices {
                         this.add_mmio_dev(Arc::new(Vgic::new()));
                     }
                     #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        warn!(
+                            "emu type: {} is not supported on this platform",
+                            config.emu_type
+                        );
+                    }
+                }
+                EmulatedDeviceType::FwCfg => {}
+                EmulatedDeviceType::ArmPl031Rtc => {
+                    this.add_mmio_dev(Arc::new(crate::Pl031::new(
+                        config.base_gpa.into(),
+                        config.length,
+                    )));
+                    info!(
+                        "PL031 RTC initialized with base GPA {base_gpa:#x} and length {length:#x}",
+                        base_gpa = config.base_gpa,
+                        length = config.length
+                    );
+                }
+                EmulatedDeviceType::CfiFlash => {
+                    let block_size = config.cfg_list.first().copied().unwrap_or(0x40000);
+                    this.add_mmio_dev(Arc::new(crate::CfiFlash::new(
+                        config.base_gpa.into(),
+                        config.length,
+                        block_size,
+                    )));
+                    info!(
+                        "CFI flash initialized with base GPA {base_gpa:#x}, length {length:#x}, \
+                         block size {block_size:#x}",
+                        base_gpa = config.base_gpa,
+                        length = config.length
+                    );
+                }
+                EmulatedDeviceType::LoongArchPchPic => {
+                    #[cfg(target_arch = "loongarch64")]
+                    {
+                        this.add_mmio_dev(Arc::new(crate::LoongArchPchPic::new(
+                            config.base_gpa.into(),
+                            config.length,
+                        )));
+                        info!(
+                            "LoongArch PCH PIC initialized with base GPA {base_gpa:#x} and length \
+                             {length:#x}",
+                            base_gpa = config.base_gpa,
+                            length = config.length
+                        );
+                    }
+                    #[cfg(not(target_arch = "loongarch64"))]
                     {
                         warn!(
                             "emu type: {} is not supported on this platform",
@@ -298,6 +362,21 @@ impl AxVmDevices {
                         warn!("IVCChannel already initialized, ignoring additional config");
                     }
                 }
+                EmulatedDeviceType::VirtioBlk => {
+                    this.add_mmio_dev(Arc::new(crate::VirtioBlk::new(
+                        config.base_gpa.into(),
+                        config.length,
+                        config.irq_id,
+                        Vec::new(),
+                    )));
+                    info!(
+                        "Virtio block initialized with base GPA {base_gpa:#x}, length \
+                         {length:#x}, irq {irq}",
+                        base_gpa = config.base_gpa,
+                        length = config.length,
+                        irq = config.irq_id
+                    );
+                }
                 _ => {
                     warn!(
                         "Emulated device {}'s type {:?} is not supported yet",
@@ -356,6 +435,76 @@ impl AxVmDevices {
     /// Add a MMIO device to the device list
     pub fn add_mmio_dev(&mut self, dev: Arc<dyn BaseMmioDeviceOps>) {
         self.emu_mmio_devices.add_dev(dev);
+    }
+
+    /// Initializes the CFI flash device at the given base address from an image.
+    pub fn load_cfi_flash_image(&self, base: GuestPhysAddr, image: &[u8]) -> AxResult {
+        let dev = self.find_mmio_dev(base).ok_or_else(|| {
+            ax_errno::ax_err_type!(
+                NotFound,
+                format!("CFI flash device at GPA {:#x} not found", base.as_usize())
+            )
+        })?;
+
+        map_device_of_type(&dev, |flash: &crate::CfiFlash| flash.load_image(image)).ok_or_else(
+            || {
+                ax_errno::ax_err_type!(
+                    InvalidInput,
+                    format!(
+                        "device at GPA {:#x} is not a CFI flash device",
+                        base.as_usize()
+                    )
+                )
+            },
+        )
+    }
+
+    /// Installs an in-memory disk image for the virtio block device at the given base address.
+    pub fn load_virtio_blk_image(&self, base: GuestPhysAddr, image: Vec<u8>) -> AxResult {
+        let dev = self.find_mmio_dev(base).ok_or_else(|| {
+            ax_errno::ax_err_type!(
+                NotFound,
+                format!(
+                    "virtio block device at GPA {:#x} not found",
+                    base.as_usize()
+                )
+            )
+        })?;
+
+        map_device_of_type(&dev, |blk: &crate::VirtioBlk| {
+            blk.load_image(image);
+            Ok(())
+        })
+        .ok_or_else(|| {
+            ax_errno::ax_err_type!(
+                InvalidInput,
+                format!(
+                    "device at GPA {:#x} is not a virtio block device",
+                    base.as_usize()
+                )
+            )
+        })?
+    }
+
+    /// Installs interrupt-controller callbacks for virtio block devices.
+    pub fn install_virtio_blk_irq_ops(&self) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let host_gicd_addr = self.iter_mmio_dev().find_map(|device| {
+                map_device_of_type(device, |gicd: &arm_vgic::v3::vgicd::VGicD| {
+                    gicd.host_gicd_addr
+                })
+            });
+
+            if let Some(host_gicd_addr) = host_gicd_addr {
+                let irq_ops = Arc::new(GpptVirtioIrq { host_gicd_addr });
+                for device in self.iter_mmio_dev() {
+                    map_device_of_type(device, |blk: &crate::VirtioBlk| {
+                        blk.set_irq_ops(irq_ops.clone());
+                    });
+                }
+            }
+        }
     }
 
     /// Add a system register device to the device list

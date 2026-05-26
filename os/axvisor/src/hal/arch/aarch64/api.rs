@@ -89,18 +89,7 @@ impl ArchIf for ArchImpl {
     }
 
     fn fetch_irq() -> u64 {
-        /// TODO: better implementation
-        let mut gic = rdrive::get_one::<rdif_intc::Intc>()
-            .expect("Failed to get GIC driver")
-            .lock()
-            .unwrap();
-        if let Some(gic) = gic.typed_mut::<arm_gic_driver::v2::Gic>() {
-            return u32::from(gic.cpu_interface().ack()) as _;
-        }
-        if let Some(gic) = gic.typed_mut::<arm_gic_driver::v3::Gic>() {
-            return gic.cpu_interface().ack1().to_u32() as _;
-        }
-        panic!("No GIC driver found");
+        crate::hal::arch::handle_physical_interrupt() as _
     }
 
     fn handle_irq() {

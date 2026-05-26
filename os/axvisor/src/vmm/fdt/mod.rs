@@ -64,6 +64,31 @@ pub fn crate_guest_fdt_with_cache(dtb_data: Vec<u8>, crate_config: &AxVMCrateCon
 
 /// Handle all FDT-related operations for guest architectures that boot with DTB.
 pub fn handle_fdt_operations(vm_config: &mut AxVMConfig, vm_create_config: &mut AxVMCrateConfig) {
+    if vm_create_config.kernel.boot_protocol.as_deref() == Some("uefi") {
+        if let Some(provided_dtb) = get_developer_provided_dtb(vm_config, vm_create_config) {
+            info!(
+                "VM[{}] uses UEFI boot protocol, loading provided firmware DTB.",
+                vm_config.id()
+            );
+            crate_guest_fdt_with_cache(provided_dtb, vm_create_config);
+            if let Some(dtb_arc) = get_vm_dtb_arc(vm_config) {
+                let dtb = dtb_arc.as_ref();
+                parse_reserved_memory_regions(vm_create_config, dtb);
+                if !vm_config.pass_through_devices().is_empty() {
+                    parse_passthrough_devices_address(vm_config, vm_create_config, dtb);
+                }
+                #[cfg(target_arch = "aarch64")]
+                parse_vm_interrupt(vm_config, dtb);
+            }
+        } else {
+            info!(
+                "VM[{}] uses UEFI boot protocol, skipping DTB generation.",
+                vm_config.id()
+            );
+        }
+        return;
+    }
+
     let host_fdt_bytes = get_host_fdt();
     let host_fdt = Fdt::from_bytes(host_fdt_bytes)
         .map_err(|e| format!("Failed to parse FDT: {e:#?}"))

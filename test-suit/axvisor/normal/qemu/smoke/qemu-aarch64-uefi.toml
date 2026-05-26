@@ -1,0 +1,19 @@
+args = [
+  "-nographic",
+  "-cpu",
+  "cortex-a72",
+  "-machine",
+  "virt,virtualization=on,gic-version=3",
+  "-m",
+  "8g",
+]
+fail_regex = [
+  "(?i)\\bpanic(?:ked)?\\b",
+  "(?i)kernel panic",
+  "(?i)exception",
+]
+# success_regex = ["(?m)^guest test pass!\\s*$"]
+success_regex = []
+shell_prefix = "~ #"
+to_bin = true
+uefi = false

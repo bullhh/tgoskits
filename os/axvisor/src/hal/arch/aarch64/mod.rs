@@ -17,6 +17,40 @@ use aarch64_cpu_ext::registers::*;
 mod api;
 pub mod cache;
 
+pub fn handle_physical_interrupt() -> usize {
+    let mut gic = rdrive::get_one::<rdif_intc::Intc>()
+        .expect("Failed to get GIC driver")
+        .lock()
+        .unwrap();
+    if let Some(gic) = gic.typed_mut::<arm_gic_driver::v2::Gic>() {
+        let cpu = gic.cpu_interface();
+        let ack = cpu.ack();
+        if ack.is_special() {
+            return u32::from(ack) as usize;
+        }
+        cpu.eoi(ack);
+        if cpu.eoi_mode_ns() {
+            cpu.dir(ack);
+        }
+        return u32::from(ack) as usize;
+    }
+
+    if let Some(gic) = gic.typed_mut::<arm_gic_driver::v3::Gic>() {
+        let cpu = gic.cpu_interface();
+        let ack = cpu.ack1();
+        if ack.is_special() {
+            return ack.to_u32() as usize;
+        }
+        cpu.eoi1(ack);
+        if cpu.eoi_mode() {
+            cpu.dir(ack);
+        }
+        return ack.to_u32() as usize;
+    }
+
+    panic!("no gic driver found")
+}
+
 pub fn inject_interrupt(irq: usize) {
     debug!("Injecting virtual interrupt: {irq}");
 
@@ -58,6 +92,13 @@ pub fn inject_interrupt_gic_v3(vector: usize) {
     use arm_gic_driver::v3::*;
 
     debug!("Injecting virtual interrupt: vector={vector}");
+    if !ICH_HCR_EL2.is_set(ICH_HCR_EL2::EN) {
+        ICH_HCR_EL2.modify(ICH_HCR_EL2::EN::SET);
+    }
+    ICH_VMCR_EL2.modify(
+        ICH_VMCR_EL2::VENG1::SET + ICH_VMCR_EL2::VPMR.val(0xff) + ICH_VMCR_EL2::VBPR1.val(0),
+    );
+
     let elsr = ICH_ELRSR_EL2.read(ICH_ELRSR_EL2::STATUS);
     let lr_num = ICH_VTR_EL2.read(ICH_VTR_EL2::LISTREGS) as usize + 1;
 
@@ -78,9 +119,7 @@ pub fn inject_interrupt_gic_v3(vector: usize) {
             && lr_val.matches_any(&[ICH_LR_EL2::STATE::Pending, ICH_LR_EL2::STATE::Active])
         {
             debug!("Virtual interrupt {vector} already pending/active in LR{i}, skipping");
-            // If the interrupt is already pending or active, we can skip injecting it again.
-            // This is important to avoid duplicate injections.
-            continue;
+            return;
         }
     }
 
@@ -101,22 +140,18 @@ pub fn inject_interrupt_gic_v3(vector: usize) {
         }
 
         if free_lr == -1 {
-            panic!("No free list register to inject IRQ {}", vector);
+            warn!("No free list register to inject IRQ {vector}");
+            return;
         }
     }
 
     ich_lr_el2_write(
         free_lr as _,
-        ICH_LR_EL2::VINTID.val(vector as u64) + ICH_LR_EL2::STATE::Pending + ICH_LR_EL2::GROUP::SET,
+        ICH_LR_EL2::VINTID.val(vector as u64)
+            + ICH_LR_EL2::STATE::Pending
+            + ICH_LR_EL2::GROUP::SET
+            + ICH_LR_EL2::PRIORITY.val(0x80),
     );
-
-    // Ensure the virtual interrupt interface is enabled
-    let en = ICH_HCR_EL2.is_set(ICH_HCR_EL2::EN);
-    if !en {
-        // Check EN bit
-        warn!("Virtual interrupt interface not enabled, enabling now");
-        ICH_HCR_EL2.modify(ICH_HCR_EL2::EN::SET);
-    }
 
     debug!("Virtual interrupt {vector} injected successfully in LR{free_lr}");
 }

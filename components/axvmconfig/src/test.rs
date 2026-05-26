@@ -32,10 +32,12 @@ phys_cpu_ids = [0x500, 0x501]
 [kernel]
 entry_point = 0xdeadbeef
 image_location = "memory"
+boot_protocol = "uefi"
 kernel_path = "amazing-os.bin"
 kernel_load_addr = 0xdeadbeef
 enable_bios = true
 bios_path = "test-bios.bin"
+uefi_vars_path = "test-vars.fd"
 bios_load_addr = 0x8000
 dtb_path = "impressive-board.dtb"
 dtb_load_addr = 0xa0000000
@@ -69,10 +71,15 @@ interrupt_mode = "passthrough"
 
     assert_eq!(config.kernel.entry_point, 0xdeadbeef);
     assert_eq!(config.kernel.image_location, Some("memory".to_string()));
+    assert_eq!(config.kernel.boot_protocol, Some("uefi".to_string()));
     assert_eq!(config.kernel.kernel_path, "amazing-os.bin");
     assert_eq!(config.kernel.kernel_load_addr, 0xdeadbeef);
     assert!(config.kernel.enable_bios);
     assert_eq!(config.kernel.bios_path, Some("test-bios.bin".to_string()));
+    assert_eq!(
+        config.kernel.uefi_vars_path,
+        Some("test-vars.fd".to_string())
+    );
     assert_eq!(config.kernel.bios_load_addr, Some(0x8000));
     assert_eq!(
         config.kernel.dtb_path,
@@ -201,6 +208,8 @@ fn test_emulated_device_type_removable() {
 
     assert!(!EmulatedDeviceType::Dummy.removable());
     assert!(!EmulatedDeviceType::Console.removable());
+    assert!(!EmulatedDeviceType::FwCfg.removable());
+    assert!(!EmulatedDeviceType::ArmPl031Rtc.removable());
     assert!(!EmulatedDeviceType::IVCChannel.removable());
     assert!(!EmulatedDeviceType::GPPTDistributor.removable());
     assert!(!EmulatedDeviceType::GPPTITS.removable());
@@ -218,6 +227,15 @@ fn test_emulated_device_type_display() {
         "interrupt controller"
     );
     assert_eq!(format!("{}", EmulatedDeviceType::Console), "console");
+    assert_eq!(format!("{}", EmulatedDeviceType::FwCfg), "fw_cfg");
+    assert_eq!(
+        format!("{}", EmulatedDeviceType::LoongArchPchPic),
+        "loongarch pch pic"
+    );
+    assert_eq!(
+        format!("{}", EmulatedDeviceType::ArmPl031Rtc),
+        "arm pl031 rtc"
+    );
     assert_eq!(format!("{}", EmulatedDeviceType::IVCChannel), "ivc channel");
     assert_eq!(
         format!("{}", EmulatedDeviceType::GPPTRedistributor),
@@ -307,12 +325,14 @@ fn test_default_implementations() {
     assert_eq!(vm_kernel_config.kernel_load_addr, 0);
     assert!(!vm_kernel_config.enable_bios);
     assert!(vm_kernel_config.bios_path.is_none());
+    assert!(vm_kernel_config.uefi_vars_path.is_none());
     assert!(vm_kernel_config.bios_load_addr.is_none());
     assert!(vm_kernel_config.dtb_path.is_none());
     assert!(vm_kernel_config.dtb_load_addr.is_none());
     assert!(vm_kernel_config.ramdisk_path.is_none());
     assert!(vm_kernel_config.ramdisk_load_addr.is_none());
     assert!(vm_kernel_config.image_location.is_none());
+    assert!(vm_kernel_config.boot_protocol.is_none());
     assert!(vm_kernel_config.cmdline.is_none());
     assert!(vm_kernel_config.disk_path.is_none());
     assert!(vm_kernel_config.memory_regions.is_empty());

@@ -166,7 +166,7 @@ pub struct GuestSystemRegisters {
     pub cntkctl_el1: u32,
     pub cntvct_el0: u64,
     cntp_ctl_el0: u32,
-    cntv_ctl_el0: u32,
+    pub cntv_ctl_el0: u32,
     cntp_tval_el0: u32,
     cntv_tval_el0: u32,
     pub cnthctl_el2: u64,

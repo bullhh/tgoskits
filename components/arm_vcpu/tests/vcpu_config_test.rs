@@ -27,6 +27,7 @@ fn test_vcpu_create_config_default() {
 
     assert_eq!(config.mpidr_el1, 0);
     assert_eq!(config.dtb_addr, 0);
+    assert!(!config.firmware_boot);
 }
 
 /// Test setting Aarch64VCpuCreateConfig fields
@@ -35,10 +36,12 @@ fn test_vcpu_create_config_fields() {
     let config = Aarch64VCpuCreateConfig {
         mpidr_el1: 0x80000000,
         dtb_addr: 0x40000000,
+        firmware_boot: true,
     };
 
     assert_eq!(config.mpidr_el1, 0x80000000);
     assert_eq!(config.dtb_addr, 0x40000000);
+    assert!(config.firmware_boot);
 }
 
 /// Test default Aarch64VCpuSetupConfig
