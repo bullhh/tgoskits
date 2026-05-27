@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use ax_errno::AxResult;
-use axaddrspace::{GuestPhysAddr, HostPhysAddr};
+use ax_page_table_multiarch::PageSize;
+use axaddrspace::{GuestPhysAddr, HostPhysAddr, MappingFlags};
 use axvisor_api::vmm::{VCpuId, VMId};
 
 use crate::exit::AxVCpuExitReason;
@@ -90,4 +91,15 @@ pub trait AxArchVCpu: Sized {
 
     /// Sets the return value that will be delivered to the guest.
     fn set_return_value(&mut self, val: usize);
+
+    /// Handles an already-resolved nested page mapping in architecture-specific hardware state.
+    fn handle_nested_page_mapping(
+        &mut self,
+        _gpa: GuestPhysAddr,
+        _hpa: HostPhysAddr,
+        _access_flags: MappingFlags,
+        _page_size: PageSize,
+    ) -> AxResult<bool> {
+        Ok(false)
+    }
 }

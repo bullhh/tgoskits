@@ -1935,6 +1935,7 @@ version = "0.5.9"
 dependencies = [
  "ax-errno",
  "ax-memory-addr",
+ "ax-page-table-multiarch",
  "ax-percpu",
  "axaddrspace",
  "axvisor_api",

@@ -1,5 +1,27 @@
 .section .text
 
+.equ CSR_GSTAT,        0x50
+.equ CSR_GTLBC,        0x54
+.equ CSR_CRMD,         0x0
+.equ CSR_PRMD,         0x1
+.equ CSR_ECFG,         0x4
+.equ CSR_SAVE0,        0x30
+.equ CSR_SAVE1,        0x31
+.equ CSR_PGD,          0x1b
+.equ CSR_TLBRERA,      0x8a
+.equ CSR_TLBRSAVE,     0x8b
+.equ CSR_TLBRELO0,     0x8c
+.equ CSR_TLBRELO1,     0x8d
+.equ CSR_TLBREHI,      0x8e
+.equ CSR_TLBRPRMD,     0x8f
+.equ CSR_GSTAT_PGM,    0x2
+.equ CSR_PRMD_PIE,     0x4
+.equ CSR_TLBRPRMD_PGM, 0x8
+.equ CSR_GTLBC_TGID,   0xff00
+.equ CSR_GTLBC_TGID0,  0x0
+.equ CSR_TIMER_IE,     0x800
+.equ CSR_CRMD_IE,      0x4
+
 .macro SAVE_GUEST_REGS
     st.d    $r0,  $sp, 0
     st.d    $r1,  $sp, 8
@@ -14,7 +36,8 @@
     st.d    $r9,  $sp, 72
     st.d    $r10, $sp, 80
     st.d    $r11, $sp, 88
-    st.d    $r12, $sp, 96
+    csrrd   $t0, CSR_SAVE0
+    st.d    $t0, $sp, 96
     st.d    $r13, $sp, 104
     st.d    $r14, $sp, 112
     st.d    $r15, $sp, 120
@@ -172,6 +195,54 @@
     st.d    $t0, $sp, 784
 .endm
 
+.macro ENTER_HOST_MODE
+    li.d    $t0, CSR_GSTAT_PGM
+    csrxchg $zero, $t0, CSR_GSTAT
+    csrrd   $t1, CSR_TLBRPRMD
+    li.d    $t0, -9
+    and     $t1, $t1, $t0
+    csrwr   $t1, CSR_TLBRPRMD
+    csrrd   $t1, CSR_GTLBC
+    li.d    $t0, CSR_GTLBC_TGID
+    andn    $t1, $t1, $t0
+    csrwr   $t1, CSR_GTLBC
+.endm
+
+.macro DISABLE_TIMER_IRQ_WITH_SAVED_GUEST_T0_T1
+    csrwr   $t1, CSR_SAVE1
+    csrrd   $t0, CSR_ECFG
+    li.d    $t1, CSR_TIMER_IE
+    andn    $t0, $t0, $t1
+    csrwr   $t0, CSR_ECFG
+    csrrd   $t1, CSR_SAVE1
+.endm
+
+.macro PREPARE_GUEST_ENTRY
+    li.d    $t0, CSR_CRMD_IE
+    csrxchg $zero, $t0, CSR_CRMD
+
+    li.d    $t0, CSR_PRMD_PIE
+    csrwr   $t0, CSR_PRMD
+
+    csrrd   $t1, CSR_TLBRERA
+    li.d    $t0, -2
+    and     $t1, $t1, $t0
+    csrwr   $t1, CSR_TLBRERA
+
+    csrrd   $t1, CSR_GTLBC
+    li.d    $t0, CSR_GTLBC_TGID
+    andn    $t1, $t1, $t0
+    ori     $t1, $t1, CSR_GTLBC_TGID0
+    csrwr   $t1, CSR_GTLBC
+
+    li.d    $t0, CSR_GSTAT_PGM
+    csrxchg $t0, $t0, CSR_GSTAT
+
+    csrrd   $t0, CSR_ECFG
+    ori     $t0, $t0, CSR_TIMER_IE
+    csrwr   $t0, CSR_ECFG
+.endm
+
 .macro RESTORE_GUEST_REGS
     ld.d    $t0, $sp, 24
     csrwr   $t0, 0x502
@@ -188,7 +259,9 @@
     gcsrwr  $t0, 0x3
     ld.d    $t0, $sp, 296
     gcsrwr  $t0, 0x4
+    gcsrrd  $t1, 0x5
     ld.d    $t0, $sp, 304
+    or      $t0, $t0, $t1
     gcsrwr  $t0, 0x5
     ld.d    $t0, $sp, 312
     gcsrwr  $t0, 0x6
@@ -299,6 +372,17 @@
     ld.d    $t0, $sp, 736
     gcsrwr  $t0, 0x183
 
+    ld.d    $t0, $sp, 256
+    csrwr   $t0, 0x6
+    csrrd   $t1, CSR_TLBRERA
+    li.d    $t0, -2
+    and     $t1, $t1, $t0
+    csrwr   $t1, CSR_TLBRERA
+    csrrd   $t1, CSR_TLBRPRMD
+    li.d    $t0, -9
+    and     $t1, $t1, $t0
+    csrwr   $t1, CSR_TLBRPRMD
+
     ld.d    $r1,  $sp, 8
     ld.d    $r2,  $sp, 16
     ld.d    $r4,  $sp, 32
@@ -330,7 +414,7 @@
     ld.d    $r30, $sp, 240
     ld.d    $r31, $sp, 248
     ld.d    $r0,  $sp, 0
-    csrwr   $sp, 0x502
+    csrrd   $sp, 0x502
 .endm
 
 .global _run_guest
@@ -339,6 +423,7 @@ _run_guest:
     addi.d  $t0, $a0, 792
     csrwr   $t0, 0x33
     move    $sp, $a0
+    PREPARE_GUEST_ENTRY
     RESTORE_GUEST_REGS
     ertn
     jr      $t1
@@ -346,6 +431,39 @@ _run_guest:
 .global _guest_exit
 _guest_exit:
     b       vmexit_trampoline
+
+.balign 4096
+.global _guest_tlb_refill_vector
+_guest_tlb_refill_vector:
+    csrwr   $t0, CSR_TLBRSAVE
+    csrrd   $t0, CSR_PGD
+
+    lddir   $t0, $t0, 3
+    beqz    $t0, .Lguest_stage2_tlb_invalid
+
+    lddir   $t0, $t0, 2
+    beqz    $t0, .Lguest_stage2_tlb_invalid
+
+    lddir   $t0, $t0, 1
+    beqz    $t0, .Lguest_stage2_tlb_invalid
+
+    ldpte   $t0, 0
+    ldpte   $t0, 1
+    tlbfill
+    csrrd   $t0, CSR_TLBRSAVE
+    ertn
+
+.Lguest_stage2_tlb_invalid:
+    csrrd   $t0, CSR_TLBRSAVE
+    csrwr   $t0, CSR_SAVE0
+    DISABLE_TIMER_IRQ_WITH_SAVED_GUEST_T0_T1
+    csrwr   $sp, 0x502
+    csrrd   $sp, 0x33
+    addi.d  $sp, $sp, -792
+    SAVE_GUEST_REGS
+    ENTER_HOST_MODE
+    li.d    $a0, 0
+    b       _guest_exit
 
 .section .vectors, "ax"
 .align 12
@@ -405,25 +523,34 @@ _exception_vectors:
     b       _sync_handler_vector
 
 _irq_handler_vector:
+    csrwr   $t0, CSR_SAVE0
+    DISABLE_TIMER_IRQ_WITH_SAVED_GUEST_T0_T1
     csrwr   $sp, 0x502
     csrrd   $sp, 0x33
     addi.d  $sp, $sp, -792
     SAVE_GUEST_REGS
+    ENTER_HOST_MODE
     li.d    $a0, 1
     b       _guest_exit
 
 _sync_handler_vector:
+    csrwr   $t0, CSR_SAVE0
+    DISABLE_TIMER_IRQ_WITH_SAVED_GUEST_T0_T1
     csrwr   $sp, 0x502
     csrrd   $sp, 0x33
     addi.d  $sp, $sp, -792
     SAVE_GUEST_REGS
+    ENTER_HOST_MODE
     li.d    $a0, 0
     b       _guest_exit
 
 _hvc_handler_vector:
+    csrwr   $t0, CSR_SAVE0
+    DISABLE_TIMER_IRQ_WITH_SAVED_GUEST_T0_T1
     csrwr   $sp, 0x502
     csrrd   $sp, 0x33
     addi.d  $sp, $sp, -792
     SAVE_GUEST_REGS
+    ENTER_HOST_MODE
     li.d    $a0, 0
     b       _guest_exit

@@ -2,8 +2,12 @@ use ax_kspin::SpinNoIrq as Mutex;
 
 pub const CSR_GSTAT: u16 = 0x50;
 pub const CSR_EENTRY: u16 = 0x0c;
+pub const CSR_TLBIDX: u16 = 0x10;
+pub const CSR_TLBEHI: u16 = 0x11;
+pub const CSR_TLBELO0: u16 = 0x12;
+pub const CSR_TLBELO1: u16 = 0x13;
 pub const CSR_GCTL: u16 = 0x51;
-pub const CSR_GTLBC: u16 = 0x15;
+pub const CSR_GTLBC: u16 = 0x54;
 pub const CSR_GINTC: u16 = 0x52;
 pub const CSR_PGDL: u16 = 0x19;
 pub const CSR_PGDH: u16 = 0x1a;
@@ -11,6 +15,9 @@ pub const CSR_PWCL: u16 = 0x1c;
 pub const CSR_PWCH: u16 = 0x1d;
 pub const CSR_STLBPS: u16 = 0x1e;
 pub const CSR_TLBRENTRY: u16 = 0x88;
+pub const CSR_TLBRELO0: u16 = 0x8c;
+pub const CSR_TLBRELO1: u16 = 0x8d;
+pub const CSR_TLBREHI: u16 = 0x8e;
 pub const CSR_ECFG: u16 = 0x4;
 
 pub const GCSR_ESTAT: usize = 0x5;
@@ -20,6 +27,8 @@ pub const GINTC_HWIS_MASK: usize = 0xff;
 pub const GINTC_HWIS_SHIFT: usize = 0;
 pub const GINTC_HWIP_MASK: usize = 0xff << 8;
 pub const GINTC_HWIP_SHIFT: usize = 8;
+pub const GINTC_HWIC_MASK: usize = 0xff << 16;
+pub const GINTC_HWIC_SHIFT: usize = 16;
 
 pub const INT_HWI0: usize = 2;
 pub const INT_HWI7: usize = 9;
@@ -128,12 +137,12 @@ pub(crate) unsafe fn gstat_set_pgm(pgm: bool) {
 
 #[inline(always)]
 pub(crate) unsafe fn gtlbc_set_use_tgid(use_tgid: bool) {
-    set_csr_bit::<CSR_GTLBC>(12, use_tgid);
+    set_csr_bit::<CSR_GTLBC>(1, use_tgid);
 }
 
 #[inline(always)]
 pub(crate) unsafe fn gtlbc_set_tgid(tgid: usize) {
-    set_csr_bits::<CSR_GTLBC>(16, 8, tgid);
+    set_csr_bits::<CSR_GTLBC>(8, 8, tgid);
 }
 
 #[inline(always)]
@@ -177,10 +186,12 @@ pub(crate) unsafe fn gcfg_set_gpm_num(gpm_num: usize) {
 }
 
 #[inline(always)]
-pub(crate) unsafe fn gintc_set_hwip(mask: usize) {
+pub(crate) unsafe fn gintc_set_hwi_passthrough(mask: usize) {
     let mut gintc = read_gintc();
     gintc &= !GINTC_HWIP_MASK;
+    gintc &= !GINTC_HWIC_MASK;
     gintc |= (mask << GINTC_HWIP_SHIFT) & GINTC_HWIP_MASK;
+    gintc |= (mask << GINTC_HWIC_SHIFT) & GINTC_HWIC_MASK;
     write_gintc(gintc);
 }
 
@@ -219,6 +230,25 @@ unsafe fn write_gintc(value: usize) {
     csr_write::<CSR_GINTC>(value);
 }
 
+fn current_hwis() -> usize {
+    (read_gintc() & GINTC_HWIS_MASK) >> GINTC_HWIS_SHIFT
+}
+
+unsafe fn pulse_hwi(vector: usize) {
+    let hwis_bit = 1 << (vector - INT_HWI0);
+
+    let mut gintc = read_gintc();
+    let cleared_hwis = current_hwis() & !hwis_bit;
+    gintc &= !GINTC_HWIS_MASK;
+    gintc |= (cleared_hwis << GINTC_HWIS_SHIFT) & GINTC_HWIS_MASK;
+    write_gintc(gintc);
+
+    let mut gintc = read_gintc();
+    gintc &= !GINTC_HWIS_MASK;
+    gintc |= ((cleared_hwis | hwis_bit) << GINTC_HWIS_SHIFT) & GINTC_HWIS_MASK;
+    write_gintc(gintc);
+}
+
 pub fn inject_interrupt(vector: usize) {
     if vector > INT_IPI {
         log::warn!("LoongArch64: invalid interrupt vector {vector}");
@@ -229,12 +259,7 @@ pub fn inject_interrupt(vector: usize) {
 
     unsafe {
         if (INT_HWI0..=INT_HWI7).contains(&vector) {
-            let hwis_bit = 1 << (vector - INT_HWI0);
-            let current_hwis = (read_gintc() & GINTC_HWIS_MASK) >> GINTC_HWIS_SHIFT;
-            let mut gintc = read_gintc();
-            gintc &= !GINTC_HWIS_MASK;
-            gintc |= ((current_hwis | hwis_bit) << GINTC_HWIS_SHIFT) & GINTC_HWIS_MASK;
-            write_gintc(gintc);
+            pulse_hwi(vector);
         } else {
             let estat = gcsr_read::<GCSR_ESTAT>();
             gcsr_write::<GCSR_ESTAT>(estat | (1usize << vector));

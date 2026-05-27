@@ -163,6 +163,18 @@ impl IrqIf for IrqIfImpl {
                     }
                 }
             }
+        } else if let IrqType::Ex(ex_irq) = irq {
+            #[cfg(feature = "hypervisor")]
+            {
+                trace!("Leaving passthrough external IRQ {ex_irq} to guest interrupt controller");
+            }
+
+            #[cfg(not(feature = "hypervisor"))]
+            {
+                if !IRQ_HANDLER_TABLE.handle(ex_irq) {
+                    debug!("Unhandled IRQ {irq:?}");
+                }
+            }
         } else {
             if !IRQ_HANDLER_TABLE.handle(irq.as_usize()) {
                 debug!("Unhandled IRQ {irq:?}");
@@ -173,8 +185,9 @@ impl IrqIf for IrqIfImpl {
             IrqType::Timer => {
                 ticlr::clear_timer_interrupt();
             }
-            IrqType::Ex(irq) => {
-                eiointc::complete_irq(irq);
+            IrqType::Ex(_irq) => {
+                #[cfg(not(feature = "hypervisor"))]
+                eiointc::complete_irq(_irq);
             }
             _ => {}
         }

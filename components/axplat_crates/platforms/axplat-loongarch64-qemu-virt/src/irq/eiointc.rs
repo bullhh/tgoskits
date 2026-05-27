@@ -68,6 +68,7 @@ pub fn claim_irq() -> Option<usize> {
     }
     None
 }
+#[cfg(not(feature = "hypervisor"))]
 pub fn complete_irq(irq: usize) {
     let (offset, bit) = split_bit(irq);
     iocsr_write_d(EIOINTC_REG_ISR + offset, bit);

@@ -7,7 +7,7 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
-use ostool::{Tool, ToolConfig};
+use ostool::{Tool, ToolConfig, build::config::Cargo, run::qemu::QemuConfig};
 use tempfile::tempdir;
 
 use super::*;
@@ -384,6 +384,37 @@ fn should_use_loongarch_lvz_only_for_axvisor_loongarch() {
         STARRY_PACKAGE,
         "loongarch64-unknown-none-softfloat"
     ));
+}
+
+#[test]
+fn direct_loongarch_qemu_stdio_only_for_plain_interactive_axvisor() {
+    let cargo = Cargo {
+        package: crate::axvisor::build::AXVISOR_PACKAGE.to_string(),
+        target: "loongarch64-unknown-none-softfloat".to_string(),
+        ..Default::default()
+    };
+    let qemu = QemuConfig {
+        to_bin: false,
+        ..Default::default()
+    };
+
+    assert!(should_use_direct_loongarch_qemu_stdio(&cargo, &qemu));
+}
+
+#[test]
+fn direct_loongarch_qemu_stdio_keeps_automated_runs_on_ostool_runner() {
+    let cargo = Cargo {
+        package: crate::axvisor::build::AXVISOR_PACKAGE.to_string(),
+        target: "loongarch64-unknown-none-softfloat".to_string(),
+        ..Default::default()
+    };
+    let qemu = QemuConfig {
+        to_bin: false,
+        success_regex: vec!["test pass".to_string()],
+        ..Default::default()
+    };
+
+    assert!(!should_use_direct_loongarch_qemu_stdio(&cargo, &qemu));
 }
 
 #[test]

@@ -122,6 +122,10 @@ impl LoongArchContextFrame {
         self.x[5] = val;
     }
 
+    pub fn set_a2(&mut self, val: usize) {
+        self.x[6] = val;
+    }
+
     pub fn set_gpr(&mut self, index: usize, val: usize) {
         match index {
             0 => {}

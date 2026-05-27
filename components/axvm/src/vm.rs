@@ -230,6 +230,7 @@ impl AxVM {
             let arch_config = AxVCpuCreateConfig {
                 cpu_id: vcpu_id,
                 dtb_addr: dtb_addr.unwrap_or_default().as_usize(),
+                boot_args: inner_mut.config.cpu_config.boot_args,
             };
 
             // FIXME: VCpu is neither `Send` nor `Sync` by design, check whether
@@ -300,15 +301,27 @@ impl AxVM {
                 });
 
         for (gpa, len) in &pt_dev_region {
-            inner_mut.address_space.map_linear(
-                GuestPhysAddr::from(*gpa),
-                HostPhysAddr::from(*gpa),
-                *len,
-                MappingFlags::DEVICE
-                    | MappingFlags::READ
-                    | MappingFlags::WRITE
-                    | MappingFlags::USER,
-            )?;
+            inner_mut
+                .address_space
+                .map_linear(
+                    GuestPhysAddr::from(*gpa),
+                    HostPhysAddr::from(*gpa),
+                    *len,
+                    MappingFlags::DEVICE
+                        | MappingFlags::READ
+                        | MappingFlags::WRITE
+                        | MappingFlags::USER,
+                )
+                .map_err(|err| {
+                    warn!(
+                        "VM[{}] failed to map passthrough region [{:#x}, {:#x}): {:?}",
+                        self.id(),
+                        *gpa,
+                        *gpa + *len,
+                        err
+                    );
+                    err
+                })?;
         }
 
         #[cfg_attr(not(target_arch = "aarch64"), expect(unused_mut))]
@@ -610,7 +623,7 @@ impl AxVM {
                     true
                 }
                 AxVCpuExitReason::NestedPageFault { addr, access_flags } => {
-                    self.handle_nested_page_fault(*addr, *access_flags)
+                    self.handle_nested_page_fault(&vcpu, *addr, *access_flags)?
                 }
                 _ => false,
             };
@@ -623,11 +636,37 @@ impl AxVM {
         Ok(exit_reason)
     }
 
-    fn handle_nested_page_fault(&self, addr: GuestPhysAddr, access_flags: MappingFlags) -> bool {
+    fn handle_nested_page_fault(
+        &self,
+        vcpu: &AxVCpuRef,
+        addr: GuestPhysAddr,
+        access_flags: MappingFlags,
+    ) -> AxResult<bool> {
         let mut guard = self.inner_mut.lock();
         let handled = guard.address_space.handle_page_fault(addr, access_flags);
-        Self::debug_nested_page_fault(self.id(), &guard, addr, access_flags, handled);
-        handled
+        let mapped = guard
+            .address_space
+            .page_table()
+            .query(addr)
+            .ok()
+            .filter(|(_, flags, _)| flags.contains(access_flags));
+        let mapped_page = mapped.map(|(hpa, flags, page_size)| (hpa, flags, page_size));
+        let translated = mapped_page.map(|(hpa, ..)| hpa);
+        let resolved = handled || translated.is_some();
+        Self::debug_nested_page_fault(self.id(), &guard, addr, access_flags, resolved);
+        drop(guard);
+
+        if !resolved {
+            return Ok(false);
+        }
+
+        if let Some((hpa, pte_flags, page_size)) = mapped_page {
+            if vcpu.handle_nested_page_mapping(addr, hpa, pte_flags, page_size)? {
+                return Ok(true);
+            }
+        }
+
+        Ok(handled)
     }
 
     fn debug_nested_page_fault(
