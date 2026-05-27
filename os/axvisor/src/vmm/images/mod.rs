@@ -27,6 +27,357 @@ mod linux;
 #[cfg(target_arch = "x86_64")]
 mod x86_boot;
 
+#[cfg(target_arch = "loongarch64")]
+pub mod loongarch_linux {
+    use alloc::vec::Vec;
+
+    use ax_errno::AxResult;
+
+    use crate::vmm::{VMRef, images::load_vm_image_from_memory};
+
+    const BOOTINFO_GPA: usize = 0x0008_0000;
+    const DTB_GPA: usize = 0x0010_0000;
+    const CMDLINE_GPA: usize = BOOTINFO_GPA;
+    const VENDOR_GPA: usize = BOOTINFO_GPA + 0x1000;
+    const SYSTAB_GPA: usize = BOOTINFO_GPA + 0x2000;
+    const CONFIG_TABLE_GPA: usize = BOOTINFO_GPA + 0x3000;
+    const BOOT_MEMMAP_GPA: usize = BOOTINFO_GPA + 0x4000;
+    const INITRD_TABLE_GPA: usize = BOOTINFO_GPA + 0x5000;
+    const EFI_MEMORY_WB: u64 = 1 << 3;
+    const EFI_SYSTEM_TABLE_SIGNATURE: u64 = 0x5453_5953_2049_4249;
+    const EFI_2_10_SYSTEM_TABLE_REVISION: u32 = (2 << 16) | 10;
+    const EFI_MEMORY_DESCRIPTOR_VERSION: u32 = 1;
+    const EFI_LOADER_DATA: u32 = 2;
+    const EFI_CONVENTIONAL_MEMORY: u32 = 7;
+    const EFI_MEMORY_DESC_SIZE: usize = 40;
+
+    pub fn setup_bootinfo(vm: VMRef, crate_config: &axvm::config::AxVMCrateConfig) -> AxResult {
+        let mut bootargs = crate_config
+            .kernel
+            .cmdline
+            .clone()
+            .unwrap_or_else(|| "console=ttyS0 root=/dev/ram rw init=/init".into());
+        if !bootargs.contains("init=") && !bootargs.contains("rdinit=") {
+            bootargs.push_str(" init=/init");
+        }
+        if !bootargs.contains("console=") {
+            bootargs.push_str(" console=ttyS0");
+        }
+
+        let mut cmdline = [0u8; 4096];
+        let bytes = bootargs.as_bytes();
+        let len = bytes.len().min(cmdline.len() - 1);
+        cmdline[..len].copy_from_slice(&bytes[..len]);
+        load_vm_image_from_memory(&cmdline, CMDLINE_GPA.into(), vm.clone())?;
+
+        let mut vendor = [0u8; 64];
+        let vendor_utf16 = [
+            b'A' as u16,
+            b'x' as u16,
+            b'v' as u16,
+            b'i' as u16,
+            b's' as u16,
+            b'o' as u16,
+            b'r' as u16,
+            0,
+        ];
+        for (idx, ch) in vendor_utf16.iter().enumerate() {
+            vendor[idx * 2..idx * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        load_vm_image_from_memory(&vendor, VENDOR_GPA.into(), vm.clone())?;
+
+        let regions = vm.memory_regions();
+        let map_size = regions.len() * EFI_MEMORY_DESC_SIZE;
+        let mut boot_memmap = Vec::new();
+        write_u64(&mut boot_memmap, map_size as u64);
+        write_u64(&mut boot_memmap, EFI_MEMORY_DESC_SIZE as u64);
+        write_u32(&mut boot_memmap, EFI_MEMORY_DESCRIPTOR_VERSION);
+        write_u32(&mut boot_memmap, 0);
+        write_u64(&mut boot_memmap, 0);
+        write_u64(&mut boot_memmap, map_size as u64);
+        for region in &regions {
+            let gpa = region.gpa.as_usize() as u64;
+            let pages = (region.size() as u64).div_ceil(4096);
+            let mem_type = match region.gpa.as_usize() {
+                BOOTINFO_GPA | DTB_GPA => EFI_LOADER_DATA,
+                _ => EFI_CONVENTIONAL_MEMORY,
+            };
+            write_efi_memory_desc(&mut boot_memmap, gpa, pages, mem_type);
+        }
+        load_vm_image_from_memory(&boot_memmap, BOOT_MEMMAP_GPA.into(), vm.clone())?;
+
+        let (dtb_addr, initrd_range) = vm.with_config(|config| {
+            let initrd_range = config.image_config.ramdisk.as_ref().and_then(|ramdisk| {
+                let size = ramdisk.size?;
+                let start = ramdisk.load_gpa.as_usize() as u64;
+                Some((start, size as u64))
+            });
+            (config.image_config.dtb_load_gpa, initrd_range)
+        });
+        let mut config_table = Vec::new();
+        write_guid(
+            &mut config_table,
+            0x800f683f,
+            0xd08b,
+            0x423a,
+            &[0xa2, 0x93, 0x96, 0x5c, 0x3c, 0x6f, 0xe2, 0xb4],
+        );
+        write_u64(&mut config_table, BOOT_MEMMAP_GPA as u64);
+        if let Some((base, size)) = initrd_range {
+            let mut initrd_table = Vec::new();
+            write_u64(&mut initrd_table, base);
+            write_u64(&mut initrd_table, size);
+            load_vm_image_from_memory(&initrd_table, INITRD_TABLE_GPA.into(), vm.clone())?;
+
+            write_guid(
+                &mut config_table,
+                0x5568e427,
+                0x68fc,
+                0x4f3d,
+                &[0xac, 0x74, 0xca, 0x55, 0x52, 0x31, 0xcc, 0x68],
+            );
+            write_u64(&mut config_table, INITRD_TABLE_GPA as u64);
+        }
+        if let Some(dtb_addr) = dtb_addr {
+            write_guid(
+                &mut config_table,
+                0xb1b621d5,
+                0xf19c,
+                0x41a5,
+                &[0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0],
+            );
+            write_u64(&mut config_table, dtb_addr.as_usize() as u64);
+        }
+        load_vm_image_from_memory(&config_table, CONFIG_TABLE_GPA.into(), vm.clone())?;
+
+        let mut systab = Vec::new();
+        write_u64(&mut systab, EFI_SYSTEM_TABLE_SIGNATURE);
+        write_u32(&mut systab, EFI_2_10_SYSTEM_TABLE_REVISION);
+        write_u32(&mut systab, 120);
+        write_u32(&mut systab, 0);
+        write_u32(&mut systab, 0);
+        write_u64(&mut systab, VENDOR_GPA as u64);
+        write_u32(&mut systab, 1);
+        write_u32(&mut systab, 0);
+        for _ in 0..8 {
+            write_u64(&mut systab, 0);
+        }
+        write_u64(&mut systab, (config_table.len() / 24) as u64);
+        write_u64(&mut systab, CONFIG_TABLE_GPA as u64);
+        load_vm_image_from_memory(&systab, SYSTAB_GPA.into(), vm.clone())?;
+
+        vm.with_config(|config| {
+            config.cpu_config.boot_args = [1, CMDLINE_GPA, SYSTAB_GPA];
+        });
+        info!(
+            "LoongArch Linux bootinfo: cmdline={:#x}, systab={:#x}, dtb={:?}, initrd={:?}",
+            CMDLINE_GPA, SYSTAB_GPA, dtb_addr, initrd_range
+        );
+
+        Ok(())
+    }
+
+    fn write_efi_memory_desc(buf: &mut Vec<u8>, phys_addr: u64, num_pages: u64, mem_type: u32) {
+        write_u32(buf, mem_type);
+        write_u32(buf, 0);
+        write_u64(buf, phys_addr);
+        write_u64(buf, 0);
+        write_u64(buf, num_pages);
+        write_u64(buf, EFI_MEMORY_WB);
+    }
+
+    fn write_guid(buf: &mut Vec<u8>, a: u32, b: u16, c: u16, d: &[u8; 8]) {
+        write_u32(buf, a);
+        write_u16(buf, b);
+        write_u16(buf, c);
+        buf.extend_from_slice(d);
+    }
+
+    fn write_u16(buf: &mut Vec<u8>, value: u16) {
+        buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_u32(buf: &mut Vec<u8>, value: u32) {
+        buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_u64(buf: &mut Vec<u8>, value: u64) {
+        buf.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+#[cfg(target_arch = "loongarch64")]
+mod loongarch_elf {
+    use ax_errno::{AxResult, ax_err_type};
+    use axaddrspace::GuestPhysAddr;
+
+    use crate::vmm::{
+        VMRef,
+        images::{load_vm_image_from_memory, zero_vm_memory},
+    };
+
+    const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
+    const ELF_CLASS_64: u8 = 2;
+    const ELF_DATA_LE: u8 = 1;
+    const EM_LOONGARCH: u16 = 258;
+    const PT_LOAD: u32 = 1;
+    const LOONGARCH_DMW_MASK: u64 = (1u64 << 48) - 1;
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct ElfInfo {
+        pub entry: GuestPhysAddr,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct ProgramHeader {
+        p_type: u32,
+        p_offset: u64,
+        p_paddr: u64,
+        p_filesz: u64,
+        p_memsz: u64,
+    }
+
+    pub fn try_load(image: &[u8], vm: VMRef) -> AxResult<Option<ElfInfo>> {
+        let Some(header) = Header::parse(image)? else {
+            return Ok(None);
+        };
+
+        for idx in 0..header.e_phnum {
+            let ph = read_program_header(image, &header, idx)?;
+            if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
+                continue;
+            }
+
+            let file_start = ph.p_offset as usize;
+            let file_size = ph.p_filesz as usize;
+            let file_end = file_start.checked_add(file_size).ok_or_else(|| {
+                ax_err_type!(
+                    InvalidInput,
+                    "LoongArch ELF LOAD segment file range overflows usize"
+                )
+            })?;
+            let mem_size = ph.p_memsz as usize;
+            if file_end > image.len() {
+                return Err(ax_err_type!(
+                    InvalidInput,
+                    format!(
+                        "LoongArch ELF LOAD segment exceeds image size: offset {:#x}, filesz {:#x}, image {:#x}",
+                        ph.p_offset,
+                        ph.p_filesz,
+                        image.len()
+                    )
+                ));
+            }
+            if ph.p_filesz > ph.p_memsz {
+                return Err(ax_err_type!(
+                    InvalidInput,
+                    "LoongArch ELF LOAD segment filesz is larger than memsz"
+                ));
+            }
+
+            let load_gpa = GuestPhysAddr::from((ph.p_paddr & LOONGARCH_DMW_MASK) as usize);
+            info!(
+                "Loading LoongArch ELF segment: paddr={:#x} -> gpa={:#x}, filesz={:#x}, memsz={:#x}",
+                ph.p_paddr,
+                load_gpa.as_usize(),
+                ph.p_filesz,
+                ph.p_memsz
+            );
+
+            zero_vm_memory(load_gpa, mem_size, vm.clone())?;
+            load_vm_image_from_memory(&image[file_start..file_end], load_gpa, vm.clone())?;
+        }
+
+        Ok(Some(ElfInfo {
+            entry: GuestPhysAddr::from(header.e_entry as usize),
+        }))
+    }
+
+    struct Header {
+        e_entry: u64,
+        e_phoff: u64,
+        e_phentsize: u16,
+        e_phnum: u16,
+    }
+
+    impl Header {
+        fn parse(image: &[u8]) -> AxResult<Option<Self>> {
+            if image.len() < 64 || &image[0..4] != ELF_MAGIC {
+                return Ok(None);
+            }
+            if image[4] != ELF_CLASS_64 || image[5] != ELF_DATA_LE {
+                return Err(ax_err_type!(
+                    InvalidInput,
+                    "LoongArch kernel ELF must be 64-bit little-endian"
+                ));
+            }
+            let machine = read_u16(image, 18)?;
+            if machine != EM_LOONGARCH {
+                return Ok(None);
+            }
+
+            let e_phentsize = read_u16(image, 54)?;
+            if e_phentsize < 56 {
+                return Err(ax_err_type!(
+                    InvalidInput,
+                    format!("LoongArch ELF program header is too small: {e_phentsize}")
+                ));
+            }
+
+            Ok(Some(Self {
+                e_entry: read_u64(image, 24)?,
+                e_phoff: read_u64(image, 32)?,
+                e_phentsize,
+                e_phnum: read_u16(image, 56)?,
+            }))
+        }
+    }
+
+    fn read_program_header(image: &[u8], header: &Header, idx: u16) -> AxResult<ProgramHeader> {
+        let start = (header.e_phoff as usize)
+            .checked_add(idx as usize * header.e_phentsize as usize)
+            .ok_or_else(|| ax_err_type!(InvalidInput, "LoongArch ELF phdr offset overflow"))?;
+        let end = start
+            .checked_add(header.e_phentsize as usize)
+            .ok_or_else(|| ax_err_type!(InvalidInput, "LoongArch ELF phdr end overflow"))?;
+        if end > image.len() {
+            return Err(ax_err_type!(
+                InvalidInput,
+                "LoongArch ELF program header exceeds image size"
+            ));
+        }
+
+        Ok(ProgramHeader {
+            p_type: read_u32(image, start)?,
+            p_offset: read_u64(image, start + 8)?,
+            p_paddr: read_u64(image, start + 24)?,
+            p_filesz: read_u64(image, start + 32)?,
+            p_memsz: read_u64(image, start + 40)?,
+        })
+    }
+
+    fn read_u16(image: &[u8], offset: usize) -> AxResult<u16> {
+        let bytes = image
+            .get(offset..offset + 2)
+            .ok_or_else(|| ax_err_type!(InvalidInput, "LoongArch ELF u16 read out of range"))?;
+        Ok(u16::from_le_bytes(bytes.try_into().unwrap()))
+    }
+
+    fn read_u32(image: &[u8], offset: usize) -> AxResult<u32> {
+        let bytes = image
+            .get(offset..offset + 4)
+            .ok_or_else(|| ax_err_type!(InvalidInput, "LoongArch ELF u32 read out of range"))?;
+        Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+    }
+
+    fn read_u64(image: &[u8], offset: usize) -> AxResult<u64> {
+        let bytes = image
+            .get(offset..offset + 8)
+            .ok_or_else(|| ax_err_type!(InvalidInput, "LoongArch ELF u64 read out of range"))?;
+        Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
+    }
+}
+
 pub fn get_image_header(config: &AxVMCrateConfig) -> Option<linux::Header> {
     match config.kernel.image_location.as_deref() {
         Some("memory") => with_memory_image(config, linux::Header::parse),
@@ -110,7 +461,7 @@ impl ImageLoader {
             .find(|&v| v.id == self.config.base.id)
             .expect("VM images is missed, Perhaps add `VM_CONFIGS=PATH/CONFIGS/FILE` command.");
 
-        load_vm_image_from_memory(vm_imags.kernel, self.kernel_load_gpa, self.vm.clone())
+        self.load_kernel_from_memory(vm_imags.kernel)
             .expect("Failed to load VM images");
 
         // Load Ramdisk image and record its size before regenerating the DTB.
@@ -123,16 +474,17 @@ impl ImageLoader {
 
         if let Some(dtb_arc) = get_vm_dtb_arc(&vm_config) {
             let _dtb_slice: &[u8] = &dtb_arc;
-            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "loongarch64",
+                target_arch = "riscv64"
+            ))]
             crate::vmm::fdt::update_fdt(
                 core::ptr::NonNull::new(_dtb_slice.as_ptr() as *mut u8).unwrap(),
                 _dtb_slice.len(),
                 self.vm.clone(),
                 &self.config,
             );
-            #[cfg(target_arch = "loongarch64")]
-            load_vm_image_from_memory(_dtb_slice, self.dtb_load_gpa.unwrap(), self.vm.clone())
-                .expect("Failed to load DTB images");
         } else {
             #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
             if let Some(buffer) = vm_imags.dtb {
@@ -147,6 +499,9 @@ impl ImageLoader {
                 info!("dtb_load_gpa not provided");
             }
         }
+
+        #[cfg(target_arch = "loongarch64")]
+        loongarch_linux::setup_bootinfo(self.vm.clone(), &self.config)?;
 
         self.load_boot_image_from_memory(vm_imags.bios)?;
 
@@ -183,6 +538,23 @@ impl ImageLoader {
         }
 
         Ok(())
+    }
+
+    fn load_kernel_from_memory(&self, kernel: &[u8]) -> AxResult {
+        #[cfg(target_arch = "loongarch64")]
+        if let Some(info) = loongarch_elf::try_load(kernel, self.vm.clone())? {
+            self.vm.with_config(|config| {
+                config.cpu_config.bsp_entry = info.entry;
+                config.cpu_config.ap_entry = info.entry;
+            });
+            info!(
+                "LoongArch ELF kernel entry set to {:#x}",
+                info.entry.as_usize()
+            );
+            return Ok(());
+        }
+
+        load_vm_image_from_memory(kernel, self.kernel_load_gpa, self.vm.clone())
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -316,6 +688,24 @@ pub fn load_vm_image_from_memory(
     Ok(())
 }
 
+pub fn zero_vm_memory(load_addr: GuestPhysAddr, size: usize, vm: VMRef) -> AxResult {
+    debug!("zeroing VM memory from {:?}, size {}", load_addr, size);
+
+    for region in vm.get_image_load_region(load_addr, size)? {
+        unsafe {
+            core::ptr::write_bytes(region.as_mut_ptr(), 0, region.len());
+        }
+
+        crate::hal::arch::cache::dcache_range(
+            CacheOp::Clean,
+            (region.as_ptr() as usize).into(),
+            region.len(),
+        );
+    }
+
+    Ok(())
+}
+
 #[cfg(feature = "fs")]
 pub mod fs {
     use super::*;
@@ -357,11 +747,7 @@ pub mod fs {
     pub(crate) fn load_vm_images_from_filesystem(loader: &ImageLoader) -> AxResult {
         info!("Loading VM images from filesystem");
         // Load kernel image.
-        load_vm_image(
-            &loader.config.kernel.kernel_path,
-            loader.kernel_load_gpa,
-            loader.vm.clone(),
-        )?;
+        load_kernel_image(loader)?;
         // Load BIOS image if needed.
         if loader.config.kernel.enable_bios
             && let Some(bios_path) = &loader.config.kernel.bios_path
@@ -405,19 +791,49 @@ pub mod fs {
         let vm_config = axvm::config::AxVMConfig::from(loader.config.clone());
         if let Some(dtb_arc) = get_vm_dtb_arc(&vm_config) {
             let _dtb_slice: &[u8] = &dtb_arc;
-            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "loongarch64",
+                target_arch = "riscv64"
+            ))]
             crate::vmm::fdt::update_fdt(
                 core::ptr::NonNull::new(_dtb_slice.as_ptr() as *mut u8).unwrap(),
                 _dtb_slice.len(),
                 loader.vm.clone(),
                 &loader.config,
             );
-            #[cfg(target_arch = "loongarch64")]
-            load_vm_image_from_memory(_dtb_slice, loader.dtb_load_gpa.unwrap(), loader.vm.clone())
-                .expect("Failed to load DTB images");
         }
 
+        #[cfg(target_arch = "loongarch64")]
+        loongarch_linux::setup_bootinfo(loader.vm.clone(), &loader.config)?;
+
         Ok(())
+    }
+
+    fn load_kernel_image(loader: &ImageLoader) -> AxResult {
+        #[cfg(target_arch = "loongarch64")]
+        {
+            let image = read_image_file(&loader.config.kernel.kernel_path)?;
+            if let Some(info) = loongarch_elf::try_load(&image, loader.vm.clone())? {
+                loader.vm.with_config(|config| {
+                    config.cpu_config.bsp_entry = info.entry;
+                    config.cpu_config.ap_entry = info.entry;
+                });
+                info!(
+                    "LoongArch ELF kernel entry set to {:#x}",
+                    info.entry.as_usize()
+                );
+                return Ok(());
+            }
+            return load_vm_image_from_memory(&image, loader.kernel_load_gpa, loader.vm.clone());
+        }
+
+        #[cfg(not(target_arch = "loongarch64"))]
+        load_vm_image(
+            &loader.config.kernel.kernel_path,
+            loader.kernel_load_gpa,
+            loader.vm.clone(),
+        )
     }
 
     pub(crate) fn load_vm_image(
@@ -449,7 +865,6 @@ pub mod fs {
         Ok(())
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn read_image_file(image_path: &str) -> AxResult<Vec<u8>> {
         use std::io::{BufReader, Read};
         let (image_file, image_size) = open_image_file(image_path)?;

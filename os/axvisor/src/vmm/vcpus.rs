@@ -494,6 +494,10 @@ fn vcpu_run() {
                     debug!("VM[{vm_id}] run VCpu[{vcpu_id}] Halt");
                     wait(vm_id)
                 }
+                AxVCpuExitReason::Idle => {
+                    trace!("VM[{vm_id}] run VCpu[{vcpu_id}] Idle");
+                    busy_wait(Duration::from_micros(50));
+                }
                 AxVCpuExitReason::Nothing => {}
                 AxVCpuExitReason::CpuDown { _state } => {
                     warn!("VM[{vm_id}] run VCpu[{vcpu_id}] CpuDown state {_state:#x}");

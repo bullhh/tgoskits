@@ -103,7 +103,24 @@ fn current_hwis() -> usize {
     (read_gintc() & GINTC_HWIS_MASK) >> GINTC_HWIS_SHIFT
 }
 
+unsafe fn pulse_hwi(vector: usize) {
+    let hwis_bit = 1 << (vector - INT_HWI0);
+
+    let mut gintc = read_gintc();
+    let cleared_hwis = current_hwis() & !hwis_bit;
+    gintc &= !GINTC_HWIS_MASK;
+    gintc |= (cleared_hwis << GINTC_HWIS_SHIFT) & GINTC_HWIS_MASK;
+    write_gintc(gintc);
+
+    let mut gintc = read_gintc();
+    gintc &= !GINTC_HWIS_MASK;
+    gintc |= ((cleared_hwis | hwis_bit) << GINTC_HWIS_SHIFT) & GINTC_HWIS_MASK;
+    write_gintc(gintc);
+}
+
 pub fn hardware_check() {
+    api::init_platform_irq_injector();
+
     let gstat = read_gstat();
     info!("CSR.GSTAT = 0x{gstat:x}");
 
@@ -138,11 +155,7 @@ pub fn inject_interrupt(vector: usize) {
 
     unsafe {
         if (INT_HWI0..=INT_HWI7).contains(&vector) {
-            let hwis_bit = 1 << (vector - INT_HWI0);
-            let mut gintc = read_gintc();
-            gintc &= !GINTC_HWIS_MASK;
-            gintc |= ((current_hwis() | hwis_bit) << GINTC_HWIS_SHIFT) & GINTC_HWIS_MASK;
-            write_gintc(gintc);
+            pulse_hwi(vector);
         } else {
             write_gcsr_estat(read_gcsr_estat() | (1usize << vector));
         }
