@@ -496,6 +496,7 @@ fn vcpu_run() {
                 }
                 AxVCpuExitReason::Idle => {
                     trace!("VM[{vm_id}] run VCpu[{vcpu_id}] Idle");
+                    super::timer::check_events();
                     busy_wait(Duration::from_micros(50));
                 }
                 AxVCpuExitReason::Nothing => {
@@ -566,6 +567,12 @@ fn vcpu_run() {
                         )
                         .unwrap();
                     }
+                }
+                AxVCpuExitReason::NestedPageFault { addr, access_flags } => {
+                    error!(
+                        "VM[{vm_id}] VCpu[{vcpu_id}] unresolvable NestedPageFault: {addr:#x?}, {access_flags:?}"
+                    );
+                    break;
                 }
                 e => {
                     warn!("VM[{vm_id}] run VCpu[{vcpu_id}] unhandled vmexit: {e:?}");

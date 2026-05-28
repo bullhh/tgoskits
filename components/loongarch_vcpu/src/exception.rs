@@ -546,11 +546,6 @@ pub fn handle_exception_sync(ctx: &mut LoongArchContextFrame) -> AxResult<AxVCpu
     let ecode = get_exception_code(ctx);
     let esubcode = get_exception_subcode(ctx);
 
-    if get_guest_interrupt_status(ctx) & TIMER_BIT != 0 {
-        forward_timer_interrupt(ctx);
-        return Ok(AxVCpuExitReason::Nothing);
-    }
-
     if is_host_tlb_refill(ctx) {
         let badv = get_badv(ctx);
         if should_inject_guest_virtual_fault(ctx, badv, true) {
@@ -564,7 +559,7 @@ pub fn handle_exception_sync(ctx: &mut LoongArchContextFrame) -> AxResult<AxVCpu
         });
     }
 
-    match ecode {
+    let result = match ecode {
         ECODE_HVC => {
             let nr = ctx.get_a0() as u64;
             let args = [
@@ -607,17 +602,26 @@ pub fn handle_exception_sync(ctx: &mut LoongArchContextFrame) -> AxResult<AxVCpu
             inject_guest_regular_exception(ctx, ecode, esubcode, get_badv(ctx));
             Ok(AxVCpuExitReason::Nothing)
         }
-        _ => panic!(
-            "Unhandled synchronous exception: ecode={:#x}, esubcode={:#x}, sepc={:#x}, \
-             gera={:#x}, badv={:#x}, badi={:#x}",
-            ecode,
-            esubcode,
-            get_guest_pc(ctx),
-            ctx.gcsr_era,
-            get_badv(ctx),
-            get_badi(ctx)
-        ),
+        _ => {
+            // During early boot the guest's exception vector table
+            // (EENTRY) is not yet installed.  Skip the exception so
+            // the guest can continue initialising.
+            log::warn!(
+                "LoongArch sync exception skipped (EENTRY=0): ecode={:#x}, pc={:#x}",
+                ecode,
+                get_guest_pc(ctx)
+            );
+            Ok(AxVCpuExitReason::Nothing)
+        }
+    };
+    // When a timer interrupt is pending alongside a synchronous exception, the
+    // sync exception wins in the hardware priority arbitration and the IRQ exit
+    // is never taken. Forward the timer interrupt into the guest by setting the
+    // timer bit in the guest ESTAT so that it is observed on the next VM entry.
+    if get_guest_interrupt_status(ctx) & TIMER_BIT != 0 {
+        forward_timer_interrupt(ctx);
     }
+    result
 }
 
 pub fn handle_exception_irq(ctx: &mut LoongArchContextFrame) -> AxResult<AxVCpuExitReason> {

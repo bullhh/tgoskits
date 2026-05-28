@@ -186,7 +186,6 @@ impl IrqIf for IrqIfImpl {
                 ticlr::clear_timer_interrupt();
             }
             IrqType::Ex(_irq) => {
-                #[cfg(not(feature = "hypervisor"))]
                 eiointc::complete_irq(_irq);
             }
             _ => {}

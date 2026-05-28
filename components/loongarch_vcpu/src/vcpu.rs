@@ -89,14 +89,6 @@ static HOST_GUEST_EXIT_EENTRY: usize = 0;
 #[ax_percpu::def_percpu]
 static HOST_ECFG_VS: usize = 0;
 
-/// TCFG.EN bit: timer enable.
-#[cfg(target_arch = "loongarch64")]
-const TCFG_EN: usize = 0x1;
-#[cfg(target_arch = "loongarch64")]
-const TCFG_PERIODIC: usize = 0x2;
-#[cfg(target_arch = "loongarch64")]
-const DEFAULT_TIMER_INITVAL: usize = 1_000_000;
-
 #[cfg(target_arch = "loongarch64")]
 const GUEST_RESET_CRMD_DIRECT: usize = 1 << 3;
 #[cfg(target_arch = "loongarch64")]
@@ -282,7 +274,10 @@ impl LoongArchVCpu {
         self.ctx.gcsr_cpuid = self.cpu_id;
 
         if config.passthrough_timer {
-            self.ctx.gcsr_tcfg = (DEFAULT_TIMER_INITVAL << 2) | TCFG_PERIODIC | TCFG_EN;
+            // Do not preset TCFG with init_val/periodic mode.
+            // The guest kernel programs TCFG/TVAL via its own timer
+            // driver.  Premature timer interrupts before guest
+            // initialisation completes cause memory corruption.
         }
     }
 
@@ -368,13 +363,15 @@ impl LoongArchVCpu {
         gcfg_set_matc(0x1);
         gcfg_set_topi(false);
         gcfg_set_toti(false);
-        gcfg_set_toe(true);
+        gcfg_set_toe(false);
         gcfg_set_top(false);
         gcfg_set_tohu(false);
         gcfg_set_toci(0x2);
         gcfg_set_gpm_num(0);
         gintc_set_hwi_passthrough(0xff);
-        set_ecfg_line_enabled(INT_TIMER, false);
+        // Keep the guest's timer LIE (ECFG.LIE[11]) enabled so that
+        // forward_timer_interrupt (which sets ESTAT.TIMER) is actually
+        // delivered to the guest hardware interrupt logic.
         prmd::set_pie(true);
     }
 
