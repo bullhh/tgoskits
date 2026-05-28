@@ -41,9 +41,6 @@ impl<H: PagingHandler> Backend<H> {
             pa_start + size,
             flags
         );
-        #[cfg(target_arch = "loongarch64")]
-        let allow_huge = false;
-        #[cfg(not(target_arch = "loongarch64"))]
         let allow_huge = true;
 
         pt.map_region(

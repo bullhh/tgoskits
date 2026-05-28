@@ -648,7 +648,9 @@ fn vcpu_run() {
                 unsafe { core::arch::asm!("csrrd {}, 0x52", out(reg) gintc) };
                 log::warn!(
                     "DBG #{count} gintc={:#010x} est={:#x} era={:#x}",
-                    gintc, ctx.gcsr_estat, ctx.gcsr_era,
+                    gintc,
+                    ctx.gcsr_estat,
+                    ctx.gcsr_era,
                 );
             }
         }

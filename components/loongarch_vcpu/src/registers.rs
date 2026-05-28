@@ -27,8 +27,6 @@ pub const GINTC_HWIS_MASK: usize = 0xff;
 pub const GINTC_HWIS_SHIFT: usize = 0;
 pub const GINTC_HWIP_MASK: usize = 0xff << 8;
 pub const GINTC_HWIP_SHIFT: usize = 8;
-pub const GINTC_HWIC_MASK: usize = 0xff << 16;
-pub const GINTC_HWIC_SHIFT: usize = 16;
 
 pub const INT_HWI0: usize = 2;
 pub const INT_HWI7: usize = 9;

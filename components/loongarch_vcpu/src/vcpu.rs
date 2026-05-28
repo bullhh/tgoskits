@@ -26,9 +26,8 @@ use crate::{
         CSR_PGDH, CSR_PGDL, CSR_PWCH, CSR_PWCL, CSR_STLBPS, CSR_TLBEHI, CSR_TLBELO0, CSR_TLBELO1,
         CSR_TLBIDX, CSR_TLBREHI, CSR_TLBRELO0, CSR_TLBRELO1, CSR_TLBRENTRY, INT_TIMER, csr_read,
         csr_write, gcfg_set_gpm_num, gcfg_set_matc, gcfg_set_toci, gcfg_set_toe, gcfg_set_tohu,
-        gcfg_set_top, gcfg_set_topi, gcfg_set_toti, get_ecfg_vs, gintc_set_hwi_passthrough,
-        gstat_set_gid, gstat_set_pgm, gtlbc_set_tgid, gtlbc_set_use_tgid, set_ecfg_line_enabled,
-        set_ecfg_vs,
+        gcfg_set_top, gcfg_set_topi, gcfg_set_toti, get_ecfg_vs, gstat_set_gid, gstat_set_pgm,
+        gtlbc_set_tgid, gtlbc_set_use_tgid, set_ecfg_line_enabled, set_ecfg_vs,
     },
 };
 
@@ -245,7 +244,8 @@ impl AxArchVCpu for LoongArchVCpu {
     ) -> AxResult<bool> {
         #[cfg(target_arch = "loongarch64")]
         unsafe {
-            self.fill_stage2_tlb(gpa, hpa, access_flags, page_size);
+            let _ = page_size;
+            self.fill_stage2_tlb(gpa, hpa, access_flags);
             Ok(true)
         }
 
@@ -404,7 +404,6 @@ impl LoongArchVCpu {
         gpa: GuestPhysAddr,
         hpa: HostPhysAddr,
         access_flags: MappingFlags,
-        _page_size: PageSize,
     ) {
         let ps = TLB_PAGE_SIZE_4K;
         let pair_size = 1usize << (ps + 1);
