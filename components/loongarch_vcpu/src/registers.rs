@@ -189,9 +189,12 @@ pub(crate) unsafe fn gcfg_set_gpm_num(gpm_num: usize) {
 pub(crate) unsafe fn gintc_set_hwi_passthrough(mask: usize) {
     let mut gintc = read_gintc();
     gintc &= !GINTC_HWIP_MASK;
-    gintc &= !GINTC_HWIC_MASK;
+    // Do NOT clear HWIC here: writing HWIC bits clears the corresponding
+    // HWIS (pending) bits in GINTC.  If an HWI was pending for the guest
+    // while a timer-induced VM exit was being handled, setting HWIC would
+    // silently discard that interrupt, eventually starving the guest's
+    // UART driver and freezing the console.
     gintc |= (mask << GINTC_HWIP_SHIFT) & GINTC_HWIP_MASK;
-    gintc |= (mask << GINTC_HWIC_SHIFT) & GINTC_HWIC_MASK;
     write_gintc(gintc);
 }
 

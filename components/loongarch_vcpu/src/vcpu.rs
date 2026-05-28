@@ -53,7 +53,7 @@ unsafe fn save_host_sp() {
 #[repr(C)]
 #[derive(Debug)]
 pub struct LoongArchVCpu {
-    ctx: LoongArchContextFrame,
+    pub ctx: LoongArchContextFrame,
     #[allow(dead_code)]
     host_stack_top: usize,
     stage2_root: HostPhysAddr,
@@ -260,6 +260,14 @@ impl AxArchVCpu for LoongArchVCpu {
 impl LoongArchVCpu {
     fn init_hv(&mut self, config: LoongArchVCpuSetupConfig) {
         self.init_vm_context(config);
+        // Configure HWI passthrough once during setup.  Writing GINTC on
+        // every VM entry (via enable_guest_mode) can clear HWIS pending
+        // bits, silently discarding interrupts that arrived between timer
+        // VM exits and starving the guest's UART driver.
+        #[cfg(target_arch = "loongarch64")]
+        unsafe {
+            crate::registers::gintc_set_hwi_passthrough(0xff);
+        }
     }
 
     fn init_vm_context(&mut self, config: LoongArchVCpuSetupConfig) {
@@ -352,7 +360,9 @@ impl LoongArchVCpu {
         core::arch::asm!("invtlb 0x0, $r0, $r0");
     }
 
-    /// Enable LVZ guest-mode hardware: GID, TGID, PGM, GCFG, GINTC, PRMD.PIE.
+    /// Enable LVZ guest-mode hardware: GID, TGID, PGM, GCFG, PRMD.PIE.
+    /// Note: GINTC HWI passthrough is configured once in init_hv(), NOT here,
+    /// because writing GINTC on every VM entry can clear HWIS pending bits.
     #[cfg(target_arch = "loongarch64")]
     unsafe fn enable_guest_mode(&self) {
         let guest_id = 0;
@@ -368,7 +378,6 @@ impl LoongArchVCpu {
         gcfg_set_tohu(false);
         gcfg_set_toci(0x2);
         gcfg_set_gpm_num(0);
-        gintc_set_hwi_passthrough(0xff);
         // Keep the guest's timer LIE (ECFG.LIE[11]) enabled so that
         // forward_timer_interrupt (which sets ESTAT.TIMER) is actually
         // delivered to the guest hardware interrupt logic.

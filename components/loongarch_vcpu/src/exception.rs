@@ -629,13 +629,16 @@ pub fn handle_exception_irq(ctx: &mut LoongArchContextFrame) -> AxResult<AxVCpuE
     let is = guest_is;
 
     if let Some(vector) = decode_interrupt_vector(is) {
-        log::debug!(
-            "LoongArch guest irq exit: vector={}, guest_is={:#x}, sepc={:#x}, gera={:#x}",
-            vector,
-            guest_is,
-            get_guest_pc(ctx),
-            ctx.gcsr_era
-        );
+        // DBG: log non-timer IRQ exits at warn level
+        if vector != INT_TIMER {
+            log::warn!(
+                "DBG irq_exit: vec={} guest_is={:#x} sepc={:#x} gera={:#x}",
+                vector,
+                guest_is,
+                get_guest_pc(ctx),
+                ctx.gcsr_era
+            );
+        }
 
         // Inject the timer interrupt into the guest by setting the timer bit
         // in the guest ESTAT. On the next VM entry RESTORE_GUEST_REGS will
