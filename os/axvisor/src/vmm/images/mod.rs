@@ -31,7 +31,7 @@ mod x86_boot;
 pub mod loongarch_linux {
     use alloc::vec::Vec;
 
-    use ax_errno::AxResult;
+    use ax_errno::{AxResult, ax_err_type};
 
     use crate::vmm::{VMRef, images::load_vm_image_from_memory};
 
@@ -52,16 +52,15 @@ pub mod loongarch_linux {
     const EFI_MEMORY_DESC_SIZE: usize = 40;
 
     pub fn setup_bootinfo(vm: VMRef, crate_config: &axvm::config::AxVMCrateConfig) -> AxResult {
-        let mut bootargs = crate_config
-            .kernel
-            .cmdline
-            .clone()
-            .unwrap_or_else(|| "console=ttyS0 root=/dev/ram rw init=/init".into());
-        if !bootargs.contains("init=") && !bootargs.contains("rdinit=") {
-            bootargs.push_str(" init=/init");
+        let bootargs =
+            crate_config.kernel.cmdline.clone().ok_or_else(|| {
+                ax_err_type!(InvalidInput, "LoongArch Linux requires kernel.cmdline")
+            })?;
+        if !has_cmdline_arg(&bootargs, "init") && !has_cmdline_arg(&bootargs, "rdinit") {
+            warn!("LoongArch Linux cmdline has no init= or rdinit= argument");
         }
-        if !bootargs.contains("console=") {
-            bootargs.push_str(" console=ttyS0");
+        if !has_cmdline_arg(&bootargs, "console") {
+            warn!("LoongArch Linux cmdline has no console= argument");
         }
 
         let mut cmdline = [0u8; 4096];
@@ -175,6 +174,12 @@ pub mod loongarch_linux {
         );
 
         Ok(())
+    }
+
+    fn has_cmdline_arg(cmdline: &str, name: &str) -> bool {
+        cmdline
+            .split_ascii_whitespace()
+            .any(|arg| arg.split_once('=').is_some_and(|(key, _)| key == name))
     }
 
     fn write_efi_memory_desc(buf: &mut Vec<u8>, phys_addr: u64, num_pages: u64, mem_type: u32) {

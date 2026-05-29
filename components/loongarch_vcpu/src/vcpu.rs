@@ -142,10 +142,12 @@ impl AxArchVCpu for LoongArchVCpu {
     fn new(_vm_id: usize, _vcpu_id: usize, config: Self::CreateConfig) -> AxResult<Self> {
         let mut ctx = LoongArchContextFrame::default();
         if config.boot_args != [0; 3] {
+            // Linux EFI-style boot
             ctx.set_argument(config.boot_args[0]);
             ctx.set_a1(config.boot_args[1]);
             ctx.set_a2(config.boot_args[2]);
         } else {
+             // default direct boot convention
             ctx.set_argument(config.cpu_id);
             ctx.set_a1(config.dtb_addr);
         }

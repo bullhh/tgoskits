@@ -481,22 +481,6 @@ fn vcpu_run() {
                 }
                 AxVCpuExitReason::ExternalInterrupt { vector } => {
                     debug!("VM[{vm_id}] run VCpu[{vcpu_id}] get irq {vector}");
-                    // DBG: count exit reasons
-                    {
-                        static TIMER_EXITS: core::sync::atomic::AtomicUsize =
-                            core::sync::atomic::AtomicUsize::new(0);
-                        static HWI_EXITS: core::sync::atomic::AtomicUsize =
-                            core::sync::atomic::AtomicUsize::new(0);
-                        #[cfg(target_arch = "loongarch64")]
-                        if vector as usize == 11 {
-                            TIMER_EXITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                        } else {
-                            HWI_EXITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                            let t = TIMER_EXITS.load(core::sync::atomic::Ordering::Relaxed);
-                            let h = HWI_EXITS.load(core::sync::atomic::Ordering::Relaxed);
-                            log::warn!("DBG HWI exit! vec={vector} timer_total={t} hwi_total={h}");
-                        }
-                    }
 
                     // TODO: maybe move this irq dispatcher to lower layer to accelerate the interrupt handling
                     ax_hal::trap::irq_handler(vector as usize);
@@ -633,26 +617,6 @@ fn vcpu_run() {
             }
 
             break;
-        }
-
-        // --- Debug: periodic heartbeat to verify guest is alive ---
-        {
-            static EXIT_COUNT: core::sync::atomic::AtomicUsize =
-                core::sync::atomic::AtomicUsize::new(0);
-            let count = EXIT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            #[cfg(target_arch = "loongarch64")]
-            if count > 0 && count % 5000 == 0 {
-                let arch = vcpu.get_arch_vcpu();
-                let ctx = &arch.ctx;
-                let gintc: usize;
-                unsafe { core::arch::asm!("csrrd {}, 0x52", out(reg) gintc) };
-                log::warn!(
-                    "DBG #{count} gintc={:#010x} est={:#x} era={:#x}",
-                    gintc,
-                    ctx.gcsr_estat,
-                    ctx.gcsr_era,
-                );
-            }
         }
     }
 
