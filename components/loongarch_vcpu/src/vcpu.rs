@@ -4,8 +4,10 @@ use ax_errno::ax_err;
 #[cfg(target_arch = "loongarch64")]
 use ax_memory_addr::VirtAddr;
 #[cfg(target_arch = "loongarch64")]
+use ax_page_table_multiarch::PageSize;
+#[cfg(target_arch = "loongarch64")]
 use ax_page_table_multiarch::loongarch64::LA64MetaData;
-use axaddrspace::{GuestPhysAddr, HostPhysAddr};
+use axaddrspace::{GuestPhysAddr, HostPhysAddr, MappingFlags};
 use axvcpu::{AxArchVCpu, AxVCpuExitReason};
 #[cfg(target_arch = "loongarch64")]
 use axvisor_api::memory;
@@ -14,20 +16,24 @@ use axvisor_api::vmm::{VCpuId, VMId};
 use loongArch64::register::prmd;
 
 #[cfg(target_arch = "loongarch64")]
-use crate::exception::{TrapKind, handle_exception_irq, handle_exception_sync};
+use crate::exception::{
+    TrapKind, emulate_fetched_guest_instruction, handle_exception_irq, handle_exception_sync,
+};
 use crate::{
     context_frame::LoongArchContextFrame,
     registers::{
-        CSR_PGDH, CSR_PGDL, CSR_PWCH, CSR_PWCL, CSR_STLBPS, CSR_TLBRENTRY, INT_TIMER, csr_read,
+        CSR_PGDH, CSR_PGDL, CSR_PWCH, CSR_PWCL, CSR_STLBPS, CSR_TLBEHI, CSR_TLBELO0, CSR_TLBELO1,
+        CSR_TLBIDX, CSR_TLBREHI, CSR_TLBRELO0, CSR_TLBRELO1, CSR_TLBRENTRY, INT_TIMER, csr_read,
         csr_write, gcfg_set_gpm_num, gcfg_set_matc, gcfg_set_toci, gcfg_set_toe, gcfg_set_tohu,
-        gcfg_set_top, gcfg_set_topi, gcfg_set_toti, get_ecfg_vs, gintc_set_hwip, gstat_set_gid,
-        gstat_set_pgm, gtlbc_set_tgid, gtlbc_set_use_tgid, set_ecfg_line_enabled, set_ecfg_vs,
+        gcfg_set_top, gcfg_set_topi, gcfg_set_toti, get_ecfg_vs, gstat_set_gid, gstat_set_pvm,
+        gtlbc_set_tgid, gtlbc_set_use_tgid, set_ecfg_line_enabled, set_ecfg_vs,
     },
 };
 
 #[cfg(target_arch = "loongarch64")]
 unsafe extern "C" {
     fn _run_guest(ctx: *mut LoongArchContextFrame) -> !;
+    fn _guest_tlb_refill_vector();
     static _exception_vectors: u8;
 }
 
@@ -45,7 +51,7 @@ unsafe fn save_host_sp() {
 #[repr(C)]
 #[derive(Debug)]
 pub struct LoongArchVCpu {
-    ctx: LoongArchContextFrame,
+    pub ctx: LoongArchContextFrame,
     #[allow(dead_code)]
     host_stack_top: usize,
     stage2_root: HostPhysAddr,
@@ -72,20 +78,11 @@ static HOST_STAGE2_STLBPS: usize = 0;
 #[cfg(target_arch = "loongarch64")]
 #[ax_percpu::def_percpu]
 static HOST_STAGE2_TLBRENTRY: usize = 0;
-#[cfg(target_arch = "loongarch64")]
 #[ax_percpu::def_percpu]
 static HOST_GUEST_EXIT_EENTRY: usize = 0;
 #[cfg(target_arch = "loongarch64")]
 #[ax_percpu::def_percpu]
 static HOST_ECFG_VS: usize = 0;
-
-/// Host CSR number for TCFG (Timer Configuration).
-#[cfg(target_arch = "loongarch64")]
-const CSR_HOST_TCFG: u16 = 0x41;
-
-/// TCFG.EN bit: timer enable.
-#[cfg(target_arch = "loongarch64")]
-const TCFG_EN: usize = 0x1;
 
 #[cfg(target_arch = "loongarch64")]
 const GUEST_RESET_CRMD_DIRECT: usize = 1 << 3;
@@ -102,11 +99,34 @@ const GUEST_BOOT_VSEG: usize = 0x9000;
 #[cfg(target_arch = "loongarch64")]
 const GUEST_BOOT_DMW: usize =
     (GUEST_BOOT_VSEG << GUEST_DMW_DA_BITS) | GUEST_DMW_PLV0 | GUEST_DMW_MAT_CC;
+#[cfg(target_arch = "loongarch64")]
+const TLB_PAGE_SIZE_4K: usize = 12;
+#[cfg(target_arch = "loongarch64")]
+const TLBIDX_PS_SHIFT: usize = 24;
+#[cfg(target_arch = "loongarch64")]
+const TLBENTRY_VALID: usize = 1 << 0;
+#[cfg(target_arch = "loongarch64")]
+const TLBENTRY_DIRTY: usize = 1 << 1;
+#[cfg(target_arch = "loongarch64")]
+const TLBENTRY_MAT_CC: usize = 1 << 4;
+#[cfg(target_arch = "loongarch64")]
+const TLBENTRY_MAT_SUC: usize = 0;
+#[cfg(target_arch = "loongarch64")]
+const TLBENTRY_GLOBAL: usize = 1 << 6;
+#[cfg(target_arch = "loongarch64")]
+const TLBENTRY_PRESENT: usize = 1 << 7;
+#[cfg(target_arch = "loongarch64")]
+const TLBENTRY_WRITE: usize = 1 << 8;
+#[cfg(target_arch = "loongarch64")]
+const TLBENTRY_NR: usize = 1 << 61;
+#[cfg(target_arch = "loongarch64")]
+const TLBENTRY_NX: usize = 1 << 62;
 
 #[derive(Clone, Debug, Default)]
 pub struct LoongArchVCpuCreateConfig {
     pub cpu_id: usize,
     pub dtb_addr: usize,
+    pub boot_args: [usize; 3],
 }
 
 #[derive(Clone, Debug, Default)]
@@ -121,8 +141,16 @@ impl AxArchVCpu for LoongArchVCpu {
 
     fn new(_vm_id: usize, _vcpu_id: usize, config: Self::CreateConfig) -> AxResult<Self> {
         let mut ctx = LoongArchContextFrame::default();
-        ctx.set_argument(config.cpu_id);
-        ctx.set_a1(config.dtb_addr);
+        if config.boot_args != [0; 3] {
+            // Linux EFI-style boot
+            ctx.set_argument(config.boot_args[0]);
+            ctx.set_a1(config.boot_args[1]);
+            ctx.set_a2(config.boot_args[2]);
+        } else {
+            // default direct boot convention
+            ctx.set_argument(config.cpu_id);
+            ctx.set_a1(config.dtb_addr);
+        }
 
         Ok(Self {
             ctx,
@@ -136,6 +164,8 @@ impl AxArchVCpu for LoongArchVCpu {
 
     fn set_entry(&mut self, entry: GuestPhysAddr) -> AxResult {
         self.ctx.sepc = entry.as_usize();
+        self.ctx.gcsr_era = entry.as_usize();
+        self.ctx.guest_pc = entry.as_usize();
         Ok(())
     }
 
@@ -152,14 +182,7 @@ impl AxArchVCpu for LoongArchVCpu {
     fn run(&mut self) -> AxResult<AxVCpuExitReason> {
         #[cfg(target_arch = "loongarch64")]
         {
-            // Before entering the guest, program the host hardware timer with the
-            // guest's requested TCFG value.  In LVZ the guest's timer CSR writes go
-            // to GCSR TCFG transparently (no GSPR trap), so the only place we can
-            // observe the guest's timer configuration is in ctx.gcsr_tcfg, which is
-            // updated by SAVE_GUEST_REGS on each VM exit.
-            self.sync_guest_timer_to_host();
-
-            log::debug!("LoongArch guest entry context:\n{}", self.ctx);
+            self.ctx.guest_pc = self.ctx.sepc;
             let exit_reason = unsafe {
                 save_host_sp();
                 self.run_guest()
@@ -214,11 +237,45 @@ impl AxArchVCpu for LoongArchVCpu {
     fn set_return_value(&mut self, val: usize) {
         self.ctx.set_a0(val);
     }
+
+    fn handle_nested_page_mapping(
+        &mut self,
+        gpa: GuestPhysAddr,
+        hpa: HostPhysAddr,
+        access_flags: MappingFlags,
+        page_size: PageSize,
+        pair_mapping: Option<(HostPhysAddr, MappingFlags)>,
+    ) -> AxResult<bool> {
+        #[cfg(target_arch = "loongarch64")]
+        unsafe {
+            let _ = page_size;
+            self.fill_stage2_tlb(gpa, hpa, access_flags, pair_mapping);
+            Ok(true)
+        }
+
+        #[cfg(not(target_arch = "loongarch64"))]
+        {
+            let _ = (gpa, hpa, access_flags, page_size, pair_mapping);
+            Ok(false)
+        }
+    }
+
+    fn handle_fetched_guest_instruction(&mut self, ins: u32) -> AxResult<Option<AxVCpuExitReason>> {
+        Ok(emulate_fetched_guest_instruction(&mut self.ctx, ins))
+    }
 }
 
 impl LoongArchVCpu {
     fn init_hv(&mut self, config: LoongArchVCpuSetupConfig) {
         self.init_vm_context(config);
+        // Configure HWI passthrough once during setup.  Writing GINTC on
+        // every VM entry (via enable_guest_mode) can clear HWIS pending
+        // bits, silently discarding interrupts that arrived between timer
+        // VM exits and starving the guest's UART driver.
+        #[cfg(target_arch = "loongarch64")]
+        unsafe {
+            crate::registers::gintc_set_hwi_passthrough(0xff);
+        }
     }
 
     fn init_vm_context(&mut self, config: LoongArchVCpuSetupConfig) {
@@ -233,36 +290,10 @@ impl LoongArchVCpu {
         self.ctx.gcsr_cpuid = self.cpu_id;
 
         if config.passthrough_timer {
-            self.ctx.gcsr_tcfg = 0x1;
-        }
-    }
-
-    /// Program the host hardware timer to match the guest's requested timer
-    /// configuration. In LVZ, guest timer CSR writes (TCFG/TVAL/TICLR) are
-    /// transparent (GCSR-swappable) and do NOT trap, so the guest's virtual
-    /// timer state is only observable via `ctx.gcsr_tcfg` which is updated by
-    /// SAVE_GUEST_REGS on each VM exit.
-    ///
-    /// By programming the host timer to match, the hardware timer fires at the
-    /// guest's requested time, causing an IRQ VM exit. The IRQ handler then
-    /// injects the timer interrupt into the guest via `gcsr_estat`.
-    ///
-    /// **Limitation**: This direct passthrough is only correct in the 1:1 vCPU
-    /// model where each vCPU exclusively owns a physical CPU. In SMP or
-    /// shared-CPU scenarios, a software-emulated timer (maintaining per-guest
-    /// virtual TCFG/TVAL) will be needed.
-    #[cfg(target_arch = "loongarch64")]
-    fn sync_guest_timer_to_host(&self) {
-        let guest_tcfg = self.ctx.gcsr_tcfg;
-        // Only program the host timer when the guest has set a non-zero
-        // init value.  With init_val=0 the timer fires immediately on
-        // every VM entry, preventing the guest from making progress.
-        let init_val = guest_tcfg >> 2;
-        if guest_tcfg & TCFG_EN != 0 && init_val != 0 {
-            log::debug!("Sync guest timer to host: gcsr_tcfg={:#x}", guest_tcfg);
-            unsafe {
-                csr_write::<CSR_HOST_TCFG>(guest_tcfg);
-            }
+            // Do not preset TCFG with init_val/periodic mode.
+            // The guest kernel programs TCFG/TVAL via its own timer
+            // driver.  Premature timer interrupts before guest
+            // initialisation completes cause memory corruption.
         }
     }
 
@@ -328,10 +359,7 @@ impl LoongArchVCpu {
     /// (CSR.TLBRENTRY), then flush stale TLB entries.
     #[cfg(target_arch = "loongarch64")]
     unsafe fn install_host_exit_vectors(&self) {
-        unsafe extern "C" {
-            fn handle_tlb_refill();
-        }
-        let tlbrentry_vaddr = VirtAddr::from_ptr_of(handle_tlb_refill as *const ());
+        let tlbrentry_vaddr = VirtAddr::from_ptr_of(_guest_tlb_refill_vector as *const ());
         let tlbrentry_paddr = memory::virt_to_phys(tlbrentry_vaddr).as_usize();
         let guest_exit_eentry = core::ptr::addr_of!(_exception_vectors) as usize;
 
@@ -340,12 +368,14 @@ impl LoongArchVCpu {
         core::arch::asm!("invtlb 0x0, $r0, $r0");
     }
 
-    /// Enable LVZ guest-mode hardware: GID, TGID, PGM, GCFG, GINTC, PRMD.PIE.
+    /// Enable LVZ guest-mode hardware: GID, TGID, PVM, GCFG, PRMD.PIE.
+    /// Note: GINTC HWI passthrough is configured once in init_hv(), NOT here,
+    /// because writing GINTC on every VM entry can clear HWIS pending bits.
     #[cfg(target_arch = "loongarch64")]
     unsafe fn enable_guest_mode(&self) {
-        let guest_id = self.vm_id + 1;
+        let guest_id = 0;
         gstat_set_gid(guest_id);
-        gstat_set_pgm(true);
+        gstat_set_pvm(true);
         gtlbc_set_use_tgid(true);
         gtlbc_set_tgid(guest_id);
         gcfg_set_matc(0x1);
@@ -356,8 +386,9 @@ impl LoongArchVCpu {
         gcfg_set_tohu(false);
         gcfg_set_toci(0x2);
         gcfg_set_gpm_num(0);
-        gintc_set_hwip(0xff);
-        set_ecfg_line_enabled(INT_TIMER, false);
+        // Keep the guest's timer LIE (ECFG.LIE[11]) enabled so that
+        // forward_timer_interrupt (which sets ESTAT.TIMER) is actually
+        // delivered to the guest hardware interrupt logic.
         prmd::set_pie(true);
     }
 
@@ -373,6 +404,114 @@ impl LoongArchVCpu {
         csr_write::<CSR_STLBPS>(HOST_STAGE2_STLBPS.read_current_raw());
         csr_write::<CSR_TLBRENTRY>(HOST_STAGE2_TLBRENTRY.read_current_raw());
         core::arch::asm!("invtlb 0x0, $r0, $r0");
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    unsafe fn fill_stage2_tlb(
+        &self,
+        gpa: GuestPhysAddr,
+        hpa: HostPhysAddr,
+        access_flags: MappingFlags,
+        pair_mapping: Option<(HostPhysAddr, MappingFlags)>,
+    ) {
+        let ps = TLB_PAGE_SIZE_4K;
+        let pair_size = 1usize << (ps + 1);
+        let page_bytes = 1usize << ps;
+        let fault_gpa = gpa.as_usize();
+        let pair_gpa = fault_gpa & !(pair_size - 1);
+        let is_odd_page = (fault_gpa & page_bytes) != 0;
+
+        let make_entry = |hpa: HostPhysAddr, flags: MappingFlags| {
+            let mat = if flags.contains(MappingFlags::DEVICE) {
+                TLBENTRY_MAT_SUC
+            } else {
+                TLBENTRY_MAT_CC
+            };
+            let mut entry_flags = TLBENTRY_VALID | TLBENTRY_PRESENT | mat | TLBENTRY_GLOBAL;
+            if flags.contains(MappingFlags::WRITE) {
+                entry_flags |= TLBENTRY_DIRTY | TLBENTRY_WRITE;
+            }
+            if !flags.contains(MappingFlags::READ) {
+                entry_flags |= TLBENTRY_NR;
+            }
+            if !flags.contains(MappingFlags::EXECUTE) {
+                entry_flags |= TLBENTRY_NX;
+            }
+            (hpa.as_usize() & !(page_bytes - 1)) | entry_flags
+        };
+
+        let (even_entry, odd_entry) = if is_odd_page {
+            let even_entry = pair_mapping
+                .map(|(pair_hpa, pair_flags)| make_entry(pair_hpa, pair_flags))
+                .unwrap_or(0);
+            (even_entry, make_entry(hpa, access_flags))
+        } else {
+            let odd_entry = pair_mapping
+                .map(|(pair_hpa, pair_flags)| make_entry(pair_hpa, pair_flags))
+                .unwrap_or(0);
+            (make_entry(hpa, access_flags), odd_entry)
+        };
+        let pair_complete = even_entry != 0 && odd_entry != 0;
+        let allow_single_half_device_entry =
+            !pair_complete && access_flags.contains(MappingFlags::DEVICE);
+
+        if !pair_complete {
+            log::warn!(
+                "LoongArch stage2 tlbfill missing pair half: gpa_base={:#x}, fault_gpa={:#x}, \
+                 access={:?}, odd={}, device_single_half={}",
+                pair_gpa,
+                fault_gpa,
+                access_flags,
+                is_odd_page,
+                allow_single_half_device_entry
+            );
+        }
+
+        if !pair_complete && !allow_single_half_device_entry {
+            return;
+        }
+
+        let old_tlbidx = csr_read::<CSR_TLBIDX>();
+        let old_tlbehi = csr_read::<CSR_TLBEHI>();
+        let old_tlbelo0 = csr_read::<CSR_TLBELO0>();
+        let old_tlbelo1 = csr_read::<CSR_TLBELO1>();
+        let old_tlbrehi = csr_read::<CSR_TLBREHI>();
+        let old_tlbrel0 = csr_read::<CSR_TLBRELO0>();
+        let old_tlbrel1 = csr_read::<CSR_TLBRELO1>();
+
+        csr_write::<CSR_TLBIDX>(ps << TLBIDX_PS_SHIFT);
+        csr_write::<CSR_TLBEHI>(pair_gpa);
+        csr_write::<CSR_TLBELO0>(even_entry);
+        csr_write::<CSR_TLBELO1>(odd_entry);
+        csr_write::<CSR_TLBREHI>(ps | pair_gpa);
+        csr_write::<CSR_TLBRELO0>(even_entry);
+        csr_write::<CSR_TLBRELO1>(odd_entry);
+        core::arch::asm!(
+            "dbar 0",
+            "invtlb 0x6, $r0, {addr}",
+            addr = in(reg) pair_gpa,
+            options(nostack)
+        );
+        core::arch::asm!("tlbsrch");
+        let search_tlbidx = csr_read::<CSR_TLBIDX>();
+        if search_tlbidx >> 31 != 0 {
+            csr_write::<CSR_TLBIDX>(ps << TLBIDX_PS_SHIFT);
+            core::arch::asm!("tlbfill");
+        } else {
+            csr_write::<CSR_TLBIDX>(
+                (search_tlbidx & ((1 << TLBIDX_PS_SHIFT) - 1)) | (ps << TLBIDX_PS_SHIFT),
+            );
+            core::arch::asm!("tlbwr");
+        }
+        core::arch::asm!("dbar 0", options(nostack));
+
+        csr_write::<CSR_TLBREHI>(old_tlbrehi);
+        csr_write::<CSR_TLBRELO0>(old_tlbrel0);
+        csr_write::<CSR_TLBRELO1>(old_tlbrel1);
+        csr_write::<CSR_TLBIDX>(old_tlbidx);
+        csr_write::<CSR_TLBEHI>(old_tlbehi);
+        csr_write::<CSR_TLBELO0>(old_tlbelo0);
+        csr_write::<CSR_TLBELO1>(old_tlbelo1);
     }
 
     #[cfg(target_arch = "loongarch64")]

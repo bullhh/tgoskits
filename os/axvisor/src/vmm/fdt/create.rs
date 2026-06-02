@@ -16,20 +16,42 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "riscv64"
+))]
 use core::ptr::NonNull;
 
 use super::vm_fdt::{FdtWriter, FdtWriterNode};
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "riscv64"
+))]
 use ax_memory_addr::MemoryAddr;
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "riscv64",
+    test
+))]
 use axaddrspace::GuestPhysAddr;
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "riscv64",
+    test
+))]
 use axvm::VMMemoryRegion;
 use axvm::config::AxVMCrateConfig;
 use fdt_parser::{Fdt, Node};
 
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "riscv64"
+))]
 use crate::vmm::{VMRef, images::load_vm_image_from_memory};
 
 // use crate::vmm::fdt::print::{print_fdt, print_guest_fdt};
@@ -276,7 +298,12 @@ fn need_cpu_node(phys_cpu_ids: &[usize], node: &Node, node_path: &str) -> bool {
 }
 
 /// Add memory node
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "riscv64",
+    test
+))]
 fn add_memory_node(
     new_memory: &[VMMemoryRegion],
     crate_config: &AxVMCrateConfig,
@@ -321,7 +348,7 @@ fn add_memory_node(
     new_fdt.property_string("device_type", "memory").unwrap();
 }
 
-#[cfg(any(target_arch = "aarch64", test))]
+#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64", test))]
 fn initrd_range_from_image_config(
     ramdisk: Option<&axvm::config::RamdiskInfo>,
 ) -> Option<(u64, u64)> {
@@ -331,7 +358,7 @@ fn initrd_range_from_image_config(
     Some((start, start + size))
 }
 
-#[cfg(any(target_arch = "aarch64", test))]
+#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64", test))]
 fn sanitize_bootargs(bootargs: &str) -> String {
     const RAMDISK_BOOTARGS: [&str; 3] = ["root=/dev/ram0", "rdinit=/init", "rootwait"];
     const FSCK_REPAIR_BOOTARG: &str = "fsck.repair=yes";
@@ -528,6 +555,131 @@ pub fn update_fdt(
     load_vm_image_from_memory(&new_fdt_bytes, dest_addr, vm).expect("Failed to load VM images");
 }
 
+#[cfg(target_arch = "loongarch64")]
+pub fn update_fdt(
+    fdt_src: NonNull<u8>,
+    dtb_size: usize,
+    vm: VMRef,
+    crate_config: &AxVMCrateConfig,
+) {
+    let fdt_bytes = unsafe { core::slice::from_raw_parts(fdt_src.as_ptr(), dtb_size) };
+    let fdt = Fdt::from_bytes(fdt_bytes)
+        .map_err(|e| format!("Failed to parse cached guest FDT: {e:#?}"))
+        .expect("Failed to parse cached guest FDT");
+    let initrd_range = vm
+        .with_config(|config| initrd_range_from_image_config(config.image_config.ramdisk.as_ref()));
+    let new_fdt_bytes = patch_loongarch_guest_fdt_for_runtime(
+        &fdt,
+        &vm.memory_regions(),
+        crate_config,
+        initrd_range,
+    );
+    let dest_addr = calculate_dtb_load_addr(vm.clone(), new_fdt_bytes.len());
+
+    load_vm_image_from_memory(&new_fdt_bytes, dest_addr, vm).expect("Failed to load VM images");
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn patch_loongarch_guest_fdt_for_runtime(
+    fdt: &Fdt,
+    memory_regions: &[VMMemoryRegion],
+    crate_config: &AxVMCrateConfig,
+    initrd_range: Option<(u64, u64)>,
+) -> Vec<u8> {
+    let mut new_fdt = FdtWriter::new().unwrap();
+    let mut previous_node_level = 0usize;
+    let mut node_stack: Vec<FdtWriterNode> = Vec::new();
+    let mut has_chosen = false;
+
+    for node in fdt.all_nodes() {
+        if node.name().starts_with("memory") {
+            continue;
+        }
+
+        if node.name() == "chosen" {
+            has_chosen = true;
+        }
+
+        if node.name() == "/" {
+            node_stack.push(new_fdt.begin_node("").unwrap());
+        } else {
+            handle_node_level_change(
+                &mut new_fdt,
+                &mut node_stack,
+                node.level,
+                previous_node_level,
+            );
+            node_stack.push(new_fdt.begin_node(node.name()).unwrap());
+        }
+        previous_node_level = node.level;
+
+        if node.name() == "chosen" {
+            copy_chosen_properties(&mut new_fdt, &node, initrd_range);
+            if let Some((initrd_start, initrd_end)) = initrd_range {
+                new_fdt
+                    .property_u64("linux,initrd-start", initrd_start)
+                    .unwrap();
+                new_fdt
+                    .property_u64("linux,initrd-end", initrd_end)
+                    .unwrap();
+            }
+        } else {
+            for prop in node.propertys() {
+                new_fdt.property(prop.name, prop.raw_value()).unwrap();
+            }
+        }
+    }
+
+    while node_stack.len() > 1 {
+        let node = node_stack.pop().unwrap();
+        new_fdt.end_node(node).unwrap();
+    }
+    assert_eq!(node_stack.len(), 1);
+
+    if !has_chosen {
+        let chosen = new_fdt.begin_node("chosen").unwrap();
+        new_fdt
+            .property_string("bootargs", "console=ttyS0 root=/dev/ram rw rdinit=/init")
+            .unwrap();
+        new_fdt
+            .property_string("stdout-path", "/serial@1fe001e0")
+            .unwrap();
+        if let Some((initrd_start, initrd_end)) = initrd_range {
+            new_fdt
+                .property_u64("linux,initrd-start", initrd_start)
+                .unwrap();
+            new_fdt
+                .property_u64("linux,initrd-end", initrd_end)
+                .unwrap();
+        }
+        new_fdt.end_node(chosen).unwrap();
+    }
+
+    let memory_node = new_fdt.begin_node("memory").unwrap();
+    add_memory_node(memory_regions, crate_config, &mut new_fdt);
+    new_fdt.end_node(memory_node).unwrap();
+
+    let root = node_stack.pop().unwrap();
+    new_fdt.end_node(root).unwrap();
+
+    new_fdt.finish().unwrap()
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn copy_chosen_properties(new_fdt: &mut FdtWriter, node: &Node, initrd_range: Option<(u64, u64)>) {
+    for prop in node.propertys() {
+        if prop.name.starts_with("linux,initrd-") && initrd_range.is_some() {
+            continue;
+        }
+        if prop.name == "bootargs" {
+            let bootargs = sanitize_bootargs(prop.str());
+            new_fdt.property_string(prop.name, &bootargs).unwrap();
+        } else {
+            new_fdt.property(prop.name, prop.raw_value()).unwrap();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{cpu_node_id, initrd_range_from_image_config, need_cpu_node, sanitize_bootargs};
@@ -618,7 +770,11 @@ mod tests {
     }
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "riscv64"
+))]
 pub(crate) fn calculate_dtb_load_addr(vm: VMRef, fdt_size: usize) -> GuestPhysAddr {
     const MB: usize = 1024 * 1024;
 

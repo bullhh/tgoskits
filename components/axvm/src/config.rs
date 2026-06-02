@@ -47,6 +47,9 @@ pub struct AxVCpuConfig {
     pub bsp_entry: GuestPhysAddr,
     /// The entry address in GPA for the Application Processor (AP).
     pub ap_entry: GuestPhysAddr,
+    /// Architecture-specific boot arguments passed in a0-a2 on LoongArch64.
+    #[cfg(target_arch = "loongarch64")]
+    pub boot_args: [usize; 3],
 }
 
 /// Ramdisk image information.
@@ -107,6 +110,8 @@ impl From<AxVMCrateConfig> for AxVMConfig {
             cpu_config: AxVCpuConfig {
                 bsp_entry: GuestPhysAddr::from(cfg.kernel.entry_point),
                 ap_entry: GuestPhysAddr::from(cfg.kernel.entry_point),
+                #[cfg(target_arch = "loongarch64")]
+                boot_args: [0; 3],
             },
             image_config: VMImageConfig {
                 kernel_load_gpa: GuestPhysAddr::from(cfg.kernel.kernel_load_addr),

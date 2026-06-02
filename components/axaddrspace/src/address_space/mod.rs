@@ -21,7 +21,8 @@ use ax_memory_set::{MemoryArea, MemorySet};
 use ax_page_table_multiarch::PagingHandler;
 
 use crate::{
-    GuestPhysAddr, GuestPhysAddrRange, mapping_err_to_ax_err, npt::NestedPageTable as PageTable,
+    GuestMemoryAccessor, GuestPhysAddr, GuestPhysAddrRange, mapping_err_to_ax_err,
+    npt::NestedPageTable as PageTable,
 };
 
 mod backend;
@@ -258,6 +259,12 @@ impl<H: PagingHandler> AddrSpace<H> {
         } else {
             None
         }
+    }
+}
+
+impl<H: PagingHandler> GuestMemoryAccessor for AddrSpace<H> {
+    fn translate_and_get_limit(&self, guest_addr: GuestPhysAddr) -> Option<(PhysAddr, usize)> {
+        self.translate_and_get_limit(guest_addr)
     }
 }
 

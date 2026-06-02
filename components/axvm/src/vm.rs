@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use alloc::{boxed::Box, format, sync::Arc, vec::Vec};
+#[cfg(target_arch = "loongarch64")]
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::{alloc::Layout, fmt};
 
 use ax_cpumask::CpuMask;
@@ -41,6 +43,19 @@ use crate::{
 const VM_ASPACE_BASE: usize = 0x0;
 const VM_ASPACE_SIZE: usize = 0x7fff_ffff_f000;
 
+#[cfg(target_arch = "loongarch64")]
+static LOONGARCH_PAIR_MAPPING_MISS_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_arch = "loongarch64")]
+fn should_log_count(counter: &AtomicUsize) -> Option<usize> {
+    let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if count <= 32 || count.is_power_of_two() || count.is_multiple_of(100_000) {
+        Some(count)
+    } else {
+        None
+    }
+}
+
 /// A vCPU with architecture-independent interface.
 type VCpu = AxVCpu<AxArchVCpuImpl>;
 /// A reference to a vCPU.
@@ -54,6 +69,15 @@ fn width_mask(width: AccessWidth) -> usize {
         AccessWidth::Word => 0xffff,
         AccessWidth::Dword => 0xffff_ffff,
         AccessWidth::Qword => usize::MAX,
+    }
+}
+
+fn access_width_bytes(width: AccessWidth) -> usize {
+    match width {
+        AccessWidth::Byte => 1,
+        AccessWidth::Word => 2,
+        AccessWidth::Dword => 4,
+        AccessWidth::Qword => 8,
     }
 }
 
@@ -230,6 +254,7 @@ impl AxVM {
             let arch_config = AxVCpuCreateConfig {
                 cpu_id: vcpu_id,
                 dtb_addr: dtb_addr.unwrap_or_default().as_usize(),
+                boot_args: inner_mut.config.cpu_config.boot_args,
             };
 
             // FIXME: VCpu is neither `Send` nor `Sync` by design, check whether
@@ -300,15 +325,26 @@ impl AxVM {
                 });
 
         for (gpa, len) in &pt_dev_region {
-            inner_mut.address_space.map_linear(
-                GuestPhysAddr::from(*gpa),
-                HostPhysAddr::from(*gpa),
-                *len,
-                MappingFlags::DEVICE
-                    | MappingFlags::READ
-                    | MappingFlags::WRITE
-                    | MappingFlags::USER,
-            )?;
+            inner_mut
+                .address_space
+                .map_linear(
+                    GuestPhysAddr::from(*gpa),
+                    HostPhysAddr::from(*gpa),
+                    *len,
+                    MappingFlags::DEVICE
+                        | MappingFlags::READ
+                        | MappingFlags::WRITE
+                        | MappingFlags::USER,
+                )
+                .inspect_err(|err| {
+                    warn!(
+                        "VM[{}] failed to map passthrough region [{:#x}, {:#x}): {:?}",
+                        self.id(),
+                        *gpa,
+                        *gpa + *len,
+                        err
+                    );
+                })?;
         }
 
         #[cfg_attr(not(target_arch = "aarch64"), expect(unused_mut))]
@@ -610,7 +646,67 @@ impl AxVM {
                     true
                 }
                 AxVCpuExitReason::NestedPageFault { addr, access_flags } => {
-                    self.handle_nested_page_fault(*addr, *access_flags)
+                    self.handle_nested_page_fault(&vcpu, *addr, *access_flags)?
+                }
+                AxVCpuExitReason::GuestMemoryRead {
+                    addr,
+                    width,
+                    reg,
+                    signed_ext,
+                } => {
+                    let raw = self.read_guest_memory_with_context(
+                        *addr,
+                        *width,
+                        #[cfg(target_arch = "loongarch64")]
+                        Some(format_args!(
+                            "VM[{}] VCpu[{vcpu_id}] guest memory read: reg={reg}, \
+                             signed_ext={signed_ext}",
+                            self.id()
+                        )),
+                    )?;
+                    let masked = raw & width_mask(*width);
+                    let val = if *signed_ext {
+                        sign_extend_value(masked, *width)
+                    } else {
+                        masked
+                    };
+                    vcpu.set_gpr(*reg, val);
+                    true
+                }
+                AxVCpuExitReason::GuestMemoryWrite { addr, width, data } => {
+                    self.write_guest_memory_with_context(
+                        *addr,
+                        *width,
+                        *data as usize,
+                        #[cfg(target_arch = "loongarch64")]
+                        Some(format_args!(
+                            "VM[{}] VCpu[{vcpu_id}] guest memory write: data={data:#x}",
+                            self.id()
+                        )),
+                    )?;
+                    true
+                }
+                AxVCpuExitReason::GuestInstructionFetch { addr } => {
+                    let ins = self.read_guest_memory_with_context(
+                        *addr,
+                        AccessWidth::Dword,
+                        #[cfg(target_arch = "loongarch64")]
+                        Some(format_args!(
+                            "VM[{}] VCpu[{vcpu_id}] guest instruction fetch",
+                            self.id()
+                        )),
+                    )? as u32;
+                    if let Some(reason) = vcpu.handle_fetched_guest_instruction(ins)? {
+                        self.handle_vcpu_exit(&vcpu, &reason)?
+                    } else {
+                        #[cfg(target_arch = "loongarch64")]
+                        warn!(
+                            "LoongArch VM[{}] VCpu[{vcpu_id}] fetched guest instruction was not \
+                             emulated: gpa={addr:#x?}, ins={ins:#x}",
+                            self.id()
+                        );
+                        false
+                    }
                 }
                 _ => false,
             };
@@ -623,11 +719,243 @@ impl AxVM {
         Ok(exit_reason)
     }
 
-    fn handle_nested_page_fault(&self, addr: GuestPhysAddr, access_flags: MappingFlags) -> bool {
+    fn handle_vcpu_exit(&self, vcpu: &AxVCpuRef, exit_reason: &AxVCpuExitReason) -> AxResult<bool> {
+        match exit_reason {
+            AxVCpuExitReason::GuestMemoryRead {
+                addr,
+                width,
+                reg,
+                signed_ext,
+            } => {
+                let raw = self.read_guest_memory_with_context(
+                    *addr,
+                    *width,
+                    #[cfg(target_arch = "loongarch64")]
+                    Some(format_args!(
+                        "VM[{}] nested guest memory read: reg={reg}, signed_ext={signed_ext}",
+                        self.id()
+                    )),
+                )?;
+                let masked = raw & width_mask(*width);
+                let val = if *signed_ext {
+                    sign_extend_value(masked, *width)
+                } else {
+                    masked
+                };
+                vcpu.set_gpr(*reg, val);
+                Ok(true)
+            }
+            AxVCpuExitReason::GuestMemoryWrite { addr, width, data } => {
+                self.write_guest_memory_with_context(
+                    *addr,
+                    *width,
+                    *data as usize,
+                    #[cfg(target_arch = "loongarch64")]
+                    Some(format_args!(
+                        "VM[{}] nested guest memory write: data={data:#x}",
+                        self.id()
+                    )),
+                )?;
+                Ok(true)
+            }
+            AxVCpuExitReason::Nothing => Ok(true),
+            _ => Ok(false),
+        }
+    }
+
+    fn handle_nested_page_fault(
+        &self,
+        vcpu: &AxVCpuRef,
+        addr: GuestPhysAddr,
+        access_flags: MappingFlags,
+    ) -> AxResult<bool> {
         let mut guard = self.inner_mut.lock();
         let handled = guard.address_space.handle_page_fault(addr, access_flags);
-        Self::debug_nested_page_fault(self.id(), &guard, addr, access_flags, handled);
-        handled
+        let mapped = guard
+            .address_space
+            .page_table()
+            .query(addr)
+            .ok()
+            .filter(|(_, flags, _)| flags.contains(access_flags));
+        let resolved = handled || mapped.is_some();
+        Self::debug_nested_page_fault(self.id(), &guard, addr, access_flags, resolved);
+
+        if !resolved {
+            return Ok(false);
+        }
+
+        if let Some((hpa, pte_flags, page_size)) = mapped {
+            let pair_addr = GuestPhysAddr::from_usize(addr.as_usize() ^ 0x1000);
+            let pair_mapping = match page_size {
+                ax_page_table_multiarch::PageSize::Size4K => {
+                    let _ = guard
+                        .address_space
+                        .handle_page_fault(pair_addr, access_flags);
+                    guard
+                        .address_space
+                        .page_table()
+                        .query(pair_addr)
+                        .ok()
+                        .map(|(pair_hpa, pair_flags, _)| (pair_hpa, pair_flags))
+                }
+                _ => {
+                    let page_size_bytes = page_size as usize;
+                    let page_base = addr.as_usize() & !(page_size_bytes - 1);
+                    let pair_in_same_mapping = pair_addr.as_usize() - page_base < page_size_bytes;
+                    if pair_in_same_mapping {
+                        let pair_hpa = if pair_addr.as_usize() > addr.as_usize() {
+                            hpa.as_usize().checked_add(0x1000)
+                        } else {
+                            hpa.as_usize().checked_sub(0x1000)
+                        };
+                        pair_hpa.map(|pair_hpa| (HostPhysAddr::from_usize(pair_hpa), pte_flags))
+                    } else {
+                        guard
+                            .address_space
+                            .page_table()
+                            .query(pair_addr)
+                            .ok()
+                            .map(|(pair_hpa, pair_flags, _)| (pair_hpa, pair_flags))
+                    }
+                }
+            };
+            #[cfg(target_arch = "loongarch64")]
+            if pair_mapping.is_none()
+                && let Some(count) = should_log_count(&LOONGARCH_PAIR_MAPPING_MISS_COUNT)
+            {
+                warn!(
+                    "LoongArch VM[{}] stage2 pair mapping miss #{count}: fault_gpa={:#x}, \
+                     pair_gpa={:#x}, hpa={:#x}, access={:?}, pte_flags={:?}, page_size={:?}, \
+                     pair_query={:?}",
+                    self.id(),
+                    addr.as_usize(),
+                    pair_addr.as_usize(),
+                    hpa.as_usize(),
+                    access_flags,
+                    pte_flags,
+                    page_size,
+                    guard.address_space.page_table().query(pair_addr)
+                );
+            }
+            drop(guard);
+
+            if vcpu.handle_nested_page_mapping(addr, hpa, pte_flags, page_size, pair_mapping)? {
+                return Ok(true);
+            }
+        } else {
+            drop(guard);
+        }
+
+        if handled {
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    fn read_guest_memory_with_context(
+        &self,
+        addr: GuestPhysAddr,
+        width: AccessWidth,
+        #[cfg(target_arch = "loongarch64")] context: Option<fmt::Arguments<'_>>,
+    ) -> AxResult<usize> {
+        #[cfg(target_arch = "loongarch64")]
+        {
+            self.read_guest_memory(addr, width).inspect_err(|err| {
+                if let Some(context) = context {
+                    warn!(
+                        "LoongArch {context} failed: gpa={addr:#x?}, width={width:?}, err={err:?}"
+                    );
+                }
+            })
+        }
+
+        #[cfg(not(target_arch = "loongarch64"))]
+        {
+            self.read_guest_memory(addr, width)
+        }
+    }
+
+    fn write_guest_memory_with_context(
+        &self,
+        addr: GuestPhysAddr,
+        width: AccessWidth,
+        value: usize,
+        #[cfg(target_arch = "loongarch64")] context: Option<fmt::Arguments<'_>>,
+    ) -> AxResult {
+        #[cfg(target_arch = "loongarch64")]
+        {
+            self.write_guest_memory(addr, width, value)
+                .inspect_err(|err| {
+                    if let Some(context) = context {
+                        warn!(
+                            "LoongArch {context} failed: gpa={addr:#x?}, width={width:?}, \
+                             err={err:?}"
+                        );
+                    }
+                })
+        }
+
+        #[cfg(not(target_arch = "loongarch64"))]
+        {
+            self.write_guest_memory(addr, width, value)
+        }
+    }
+
+    fn read_guest_memory(&self, addr: GuestPhysAddr, width: AccessWidth) -> AxResult<usize> {
+        let guard = self.inner_mut.lock();
+        let size = access_width_bytes(width);
+        let mut value = 0usize;
+        match guard.address_space.translated_byte_buffer(addr, size) {
+            Some(buffers) => {
+                let mut copied = 0;
+                for buffer in buffers {
+                    for byte in buffer.iter().take(size - copied) {
+                        value |= (*byte as usize) << (copied * 8);
+                        copied += 1;
+                    }
+                    if copied == size {
+                        break;
+                    }
+                }
+                if copied == size {
+                    Ok(value)
+                } else {
+                    Err(AxError::InvalidInput)
+                }
+            }
+            None => Err(AxError::InvalidInput),
+        }
+    }
+
+    fn write_guest_memory(
+        &self,
+        addr: GuestPhysAddr,
+        width: AccessWidth,
+        value: usize,
+    ) -> AxResult {
+        let guard = self.inner_mut.lock();
+        let size = access_width_bytes(width);
+        match guard.address_space.translated_byte_buffer(addr, size) {
+            Some(buffers) => {
+                let mut copied = 0;
+                for buffer in buffers {
+                    for byte in buffer.iter_mut().take(size - copied) {
+                        *byte = ((value >> (copied * 8)) & 0xff) as u8;
+                        copied += 1;
+                    }
+                    if copied == size {
+                        break;
+                    }
+                }
+                if copied == size {
+                    Ok(())
+                } else {
+                    Err(AxError::InvalidInput)
+                }
+            }
+            None => Err(AxError::InvalidInput),
+        }
     }
 
     fn debug_nested_page_fault(

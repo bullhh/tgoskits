@@ -103,7 +103,7 @@ aarch64-cpu-ext = "0.1"
 arm-gic-driver = { workspace = true, features = ["rdif"] }
 
 [target.'cfg(target_arch = "loongarch64")'.dependencies]
-ax-plat-loongarch64-qemu-virt = { workspace = true, default-features = false, features = ["irq", "smp"] }
+ax-plat-loongarch64-qemu-virt = { workspace = true, default-features = false, features = ["hypervisor"] }
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 ax-plat-riscv64-qemu-virt = { workspace = true, features = ["hypervisor"] }
 riscv_vcpu = { workspace = true }

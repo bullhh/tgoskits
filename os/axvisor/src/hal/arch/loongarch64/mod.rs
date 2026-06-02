@@ -10,7 +10,7 @@ const CSR_GINTC: u16 = 0x52;
 
 const GCSR_ESTAT: usize = 0x5;
 
-const GSTAT_PGM: usize = 1 << 1;
+const GSTAT_PVM: usize = 1 << 1;
 const GSTAT_GIDBITS_MASK: usize = 0x3f << 4;
 const GSTAT_GIDBITS_SHIFT: usize = 4;
 const GSTAT_GID_MASK: usize = 0xff << 16;
@@ -103,7 +103,24 @@ fn current_hwis() -> usize {
     (read_gintc() & GINTC_HWIS_MASK) >> GINTC_HWIS_SHIFT
 }
 
+unsafe fn pulse_hwi(vector: usize) {
+    let hwis_bit = 1 << (vector - INT_HWI0);
+
+    let mut gintc = read_gintc();
+    let cleared_hwis = current_hwis() & !hwis_bit;
+    gintc &= !GINTC_HWIS_MASK;
+    gintc |= (cleared_hwis << GINTC_HWIS_SHIFT) & GINTC_HWIS_MASK;
+    write_gintc(gintc);
+
+    let mut gintc = read_gintc();
+    gintc &= !GINTC_HWIS_MASK;
+    gintc |= ((cleared_hwis | hwis_bit) << GINTC_HWIS_SHIFT) & GINTC_HWIS_MASK;
+    write_gintc(gintc);
+}
+
 pub fn hardware_check() {
+    api::init_platform_irq_injector();
+
     let gstat = read_gstat();
     info!("CSR.GSTAT = 0x{gstat:x}");
 
@@ -113,10 +130,10 @@ pub fn hardware_check() {
         warn!("LoongArch virtualization extensions not supported (CPUCFG.2.LVZ[10]=0)");
     }
 
-    if (gstat & GSTAT_PGM) != 0 {
-        info!("Guest mode currently enabled (PGM=1)");
+    if (gstat & GSTAT_PVM) != 0 {
+        info!("Next ERTN will enter guest mode (PVM=1)");
     } else {
-        info!("Guest mode currently disabled (PGM=0)");
+        info!("Next ERTN will stay in host mode (PVM=0)");
     }
 
     let gidbits = get_gidbits();
@@ -138,11 +155,7 @@ pub fn inject_interrupt(vector: usize) {
 
     unsafe {
         if (INT_HWI0..=INT_HWI7).contains(&vector) {
-            let hwis_bit = 1 << (vector - INT_HWI0);
-            let mut gintc = read_gintc();
-            gintc &= !GINTC_HWIS_MASK;
-            gintc |= ((current_hwis() | hwis_bit) << GINTC_HWIS_SHIFT) & GINTC_HWIS_MASK;
-            write_gintc(gintc);
+            pulse_hwi(vector);
         } else {
             write_gcsr_estat(read_gcsr_estat() | (1usize << vector));
         }
