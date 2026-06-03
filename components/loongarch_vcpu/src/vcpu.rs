@@ -359,7 +359,7 @@ impl AxArchVCpu for LoongArchVCpu {
             crate::registers::inject_interrupt(vector);
         } else {
             if INJECT_INTERRUPT_CTX_LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
-                log::info!(
+                log::debug!(
                     "LoongArch queue local interrupt in vCPU context: vector={}, old_estat={:#x}, \
                      new_estat={:#x}",
                     vector,

@@ -1,5 +1,5 @@
 #[cfg(feature = "hypervisor")]
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use ax_plat::irq::{HandlerTable, IpiTarget, IrqHandler, IrqIf};
 use loongArch64::{
@@ -10,8 +10,6 @@ use loongArch64::{
     },
 };
 
-#[cfg(feature = "hypervisor")]
-use crate::config::devices::UART_IRQ;
 use crate::config::devices::{EIOINTC_IRQ, IPI_IRQ, TIMER_IRQ};
 
 // TODO: move these modules to a separate crate
@@ -23,7 +21,13 @@ pub const MAX_IRQ_COUNT: usize = 256;
 const IOCSR_IPI_SEND_CPU_SHIFT: u32 = 16;
 const IOCSR_IPI_SEND_BLOCKING: u32 = 1 << 31;
 #[cfg(feature = "hypervisor")]
-const PASSTHROUGH_WAKE_IRQS: &[usize] = &[UART_IRQ, 16, 17, 18, 19];
+const IRQ_ROUTE_NONE: usize = 0;
+#[cfg(feature = "hypervisor")]
+const IRQ_TARGET_NONE: usize = usize::MAX;
+#[cfg(feature = "hypervisor")]
+const IRQ_BITSET_WORDS: usize = MAX_IRQ_COUNT / 64;
+#[cfg(feature = "hypervisor")]
+const IRQ_TARGET_VM_SHIFT: usize = 32;
 
 // [Loongson 3A5000 Manual](https://loongson.github.io/LoongArch-Documentation/Loongson-3A5000-usermanual-EN.html)
 // See Section 10.2 for details about IPI registers
@@ -45,6 +49,24 @@ static IRQ_HANDLER_TABLE: HandlerTable<MAX_IRQ_COUNT> = HandlerTable::new();
 #[cfg(feature = "hypervisor")]
 static VIRTUAL_IRQ_INJECTOR: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 #[cfg(feature = "hypervisor")]
+static GUEST_IRQ_ROUTES: [AtomicUsize; MAX_IRQ_COUNT] =
+    [const { AtomicUsize::new(IRQ_ROUTE_NONE) }; MAX_IRQ_COUNT];
+#[cfg(feature = "hypervisor")]
+static GUEST_IRQ_TARGETS: [AtomicUsize; MAX_IRQ_COUNT] =
+    [const { AtomicUsize::new(IRQ_TARGET_NONE) }; MAX_IRQ_COUNT];
+#[cfg(feature = "hypervisor")]
+static GUEST_IRQ_PENDING: [AtomicU64; IRQ_BITSET_WORDS] =
+    [const { AtomicU64::new(0) }; IRQ_BITSET_WORDS];
+#[cfg(feature = "hypervisor")]
+static GUEST_IRQ_DELEGATED: [AtomicU64; IRQ_BITSET_WORDS] =
+    [const { AtomicU64::new(0) }; IRQ_BITSET_WORDS];
+#[cfg(feature = "hypervisor")]
+static GUEST_IRQ_COMPLETED_OBSERVED: [AtomicU64; IRQ_BITSET_WORDS] =
+    [const { AtomicU64::new(0) }; IRQ_BITSET_WORDS];
+#[cfg(feature = "hypervisor")]
+static GUEST_IRQ_INJECT_COUNT: [AtomicUsize; MAX_IRQ_COUNT] =
+    [const { AtomicUsize::new(0) }; MAX_IRQ_COUNT];
+#[cfg(feature = "hypervisor")]
 static PASSTHROUGH_IRQ_LOGS: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 #[cfg(feature = "hypervisor")]
@@ -54,27 +76,181 @@ static IRQ_HANDLE_LOGS: core::sync::atomic::AtomicUsize = core::sync::atomic::At
 
 /// Registers the virtual interrupt injector used by hypervisor builds.
 #[cfg(feature = "hypervisor")]
-pub fn register_virtual_irq_injector(injector: fn(usize)) {
+pub fn register_virtual_irq_injector(injector: fn(usize, usize, usize)) {
     VIRTUAL_IRQ_INJECTOR.store(injector as *mut (), Ordering::Release);
     info!("LoongArch platform virtual IRQ injector registered");
+}
+
+#[cfg(feature = "hypervisor")]
+fn irq_bit(irq: usize) -> Option<(usize, u64)> {
+    if irq >= MAX_IRQ_COUNT {
+        return None;
+    }
+    Some((irq / 64, 1u64 << (irq % 64)))
+}
+
+#[cfg(feature = "hypervisor")]
+fn set_irq_bit(bits: &[AtomicU64; IRQ_BITSET_WORDS], irq: usize) {
+    if let Some((word, bit)) = irq_bit(irq) {
+        bits[word].fetch_or(bit, Ordering::AcqRel);
+    }
+}
+
+#[cfg(feature = "hypervisor")]
+fn clear_irq_bit(bits: &[AtomicU64; IRQ_BITSET_WORDS], irq: usize) {
+    if let Some((word, bit)) = irq_bit(irq) {
+        bits[word].fetch_and(!bit, Ordering::AcqRel);
+    }
+}
+
+#[cfg(feature = "hypervisor")]
+fn is_irq_bit_set(bits: &[AtomicU64; IRQ_BITSET_WORDS], irq: usize) -> bool {
+    irq_bit(irq)
+        .map(|(word, bit)| (bits[word].load(Ordering::Acquire) & bit) != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(feature = "hypervisor")]
+fn encode_guest_vector(vector: usize) -> usize {
+    vector + 1
+}
+
+#[cfg(feature = "hypervisor")]
+fn decode_guest_vector(encoded: usize) -> Option<usize> {
+    if encoded == IRQ_ROUTE_NONE {
+        None
+    } else {
+        Some(encoded - 1)
+    }
+}
+
+#[cfg(feature = "hypervisor")]
+fn encode_guest_target(vm_id: usize, vcpu_id: usize) -> usize {
+    (vm_id << IRQ_TARGET_VM_SHIFT) | vcpu_id
+}
+
+#[cfg(feature = "hypervisor")]
+fn decode_guest_target(encoded: usize) -> Option<(usize, usize)> {
+    if encoded == IRQ_TARGET_NONE {
+        None
+    } else {
+        Some((
+            encoded >> IRQ_TARGET_VM_SHIFT,
+            encoded & ((1usize << IRQ_TARGET_VM_SHIFT) - 1),
+        ))
+    }
+}
+
+#[cfg(feature = "hypervisor")]
+fn guest_route(physical_irq: usize) -> Option<(usize, usize, usize)> {
+    if physical_irq >= MAX_IRQ_COUNT {
+        return None;
+    }
+    let guest_vector = decode_guest_vector(GUEST_IRQ_ROUTES[physical_irq].load(Ordering::Acquire))?;
+    let (vm_id, vcpu_id) =
+        decode_guest_target(GUEST_IRQ_TARGETS[physical_irq].load(Ordering::Acquire))?;
+    Some((vm_id, vcpu_id, guest_vector))
+}
+
+#[cfg(feature = "hypervisor")]
+fn eiointc_irq_is_pending(eio_isr: u64, physical_irq: usize) -> bool {
+    (eio_isr & (1u64 << (physical_irq % 64))) != 0
+}
+
+/// Routes one physical EIOINTC/PCH-PIC IRQ to a guest CPU interrupt vector.
+///
+/// The physical IRQ remains owned by the guest: the host may read EIOINTC ISR to
+/// discover the pending source, but it must not complete the IRQ. The guest sees
+/// the configured CPU vector and performs the real controller claim/complete
+/// through its passthrough interrupt-controller MMIO.
+#[cfg(feature = "hypervisor")]
+pub fn register_guest_irq_route(
+    physical_irq: usize,
+    vm_id: usize,
+    vcpu_id: usize,
+    guest_vector: usize,
+) {
+    if physical_irq >= MAX_IRQ_COUNT {
+        warn!("LoongArch guest IRQ route ignored: physical IRQ {physical_irq} out of range");
+        return;
+    }
+
+    GUEST_IRQ_ROUTES[physical_irq].store(encode_guest_vector(guest_vector), Ordering::Release);
+    GUEST_IRQ_TARGETS[physical_irq].store(encode_guest_target(vm_id, vcpu_id), Ordering::Release);
+    eiointc::enable_irq(physical_irq);
+    pch_pic::enable_irq(physical_irq);
+
+    let (eio_enable, eio_bounce, eio_isr) = eiointc::debug_snapshot(physical_irq);
+    let (pic_mask, pic_htmsi, pic_edge, pic_pol, pic_htv) = pch_pic::debug_snapshot(physical_irq);
+    debug!(
+        "LoongArch guest IRQ route: physical_irq={}, target=VM[{}] VCpu[{}], guest_vector={}, \
+         eio_enable={:#x}, eio_bounce={:#x}, eio_isr={:#x}, pch_mask={:#x}, pch_htmsi={:#x}, \
+         pch_edge={:#x}, pch_pol={:#x}, pch_htvec={:#x}",
+        physical_irq,
+        vm_id,
+        vcpu_id,
+        guest_vector,
+        eio_enable,
+        eio_bounce,
+        eio_isr,
+        pic_mask,
+        pic_htmsi,
+        pic_edge,
+        pic_pol,
+        pic_htv
+    );
+}
+
+/// Logs the currently registered guest-owned IRQ routes and their runtime state.
+#[cfg(feature = "hypervisor")]
+pub fn log_guest_irq_routes(reason: &str) {
+    let mut route_count = 0usize;
+    for (physical_irq, inject_count) in GUEST_IRQ_INJECT_COUNT.iter().enumerate() {
+        let Some((vm_id, vcpu_id, guest_vector)) = guest_route(physical_irq) else {
+            continue;
+        };
+        route_count += 1;
+        let pending = is_irq_bit_set(&GUEST_IRQ_PENDING, physical_irq);
+        let delegated = is_irq_bit_set(&GUEST_IRQ_DELEGATED, physical_irq);
+        let (eio_enable, eio_bounce, eio_isr) = eiointc::debug_snapshot(physical_irq);
+        let controller_pending = eiointc_irq_is_pending(eio_isr, physical_irq);
+        if delegated && !controller_pending {
+            set_irq_bit(&GUEST_IRQ_COMPLETED_OBSERVED, physical_irq);
+        }
+        let completed_observed = is_irq_bit_set(&GUEST_IRQ_COMPLETED_OBSERVED, physical_irq);
+        let inject_count = inject_count.load(Ordering::Acquire);
+        let (pic_mask, pic_htmsi, pic_edge, pic_pol, pic_htv) =
+            pch_pic::debug_snapshot(physical_irq);
+        debug!(
+            "  physical_irq={}, target=VM[{}] VCpu[{}], guest_vector={}, pending={}, \
+             delegated={}, completed_observed={}, controller_pending={}, inject_count={}, \
+             eio_enable={:#x}, eio_bounce={:#x}, eio_isr={:#x}, pch_mask={:#x}, pch_htmsi={:#x}, \
+             pch_edge={:#x}, pch_pol={:#x}, pch_htvec={:#x}",
+            physical_irq,
+            vm_id,
+            vcpu_id,
+            guest_vector,
+            pending,
+            delegated,
+            completed_observed,
+            controller_pending,
+            inject_count,
+            eio_enable,
+            eio_bounce,
+            eio_isr,
+            pic_mask,
+            pic_htmsi,
+            pic_edge,
+            pic_pol,
+            pic_htv
+        );
+    }
+    info!("LoongArch guest IRQ route snapshot: {reason}, routes={route_count}");
 }
 
 pub(crate) fn init() {
     eiointc::init();
     pch_pic::init();
-    #[cfg(feature = "hypervisor")]
-    for irq in PASSTHROUGH_WAKE_IRQS {
-        eiointc::enable_irq(*irq);
-        pch_pic::enable_irq(*irq);
-        let (eio_enable, eio_bounce, eio_isr) = eiointc::debug_snapshot(*irq);
-        let (pic_mask, pic_htmsi, pic_edge, pic_pol, pic_htv) = pch_pic::debug_snapshot(*irq);
-        info!(
-            "LoongArch passthrough wake IRQ init: irq={}, eio_enable={:#x}, eio_bounce={:#x}, \
-             eio_isr={:#x}, pch_mask={:#x}, pch_htmsi={:#x}, pch_edge={:#x}, pch_pol={:#x}, \
-             pch_htvec={:#x}",
-            *irq, eio_enable, eio_bounce, eio_isr, pic_mask, pic_htmsi, pic_edge, pic_pol, pic_htv
-        );
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,7 +316,7 @@ impl IrqIf for IrqIfImpl {
                     let (eio_enable, eio_bounce, eio_isr) = eiointc::debug_snapshot(irq);
                     let (pic_mask, pic_htmsi, pic_edge, pic_pol, pic_htv) =
                         pch_pic::debug_snapshot(irq);
-                    info!(
+                    debug!(
                         "LoongArch IRQ set_enable: irq={}, enabled={}, eio_enable={:#x}, \
                          eio_bounce={:#x}, eio_isr={:#x}, pch_mask={:#x}, pch_htmsi={:#x}, \
                          pch_edge={:#x}, pch_pol={:#x}, pch_htvec={:#x}",
@@ -206,7 +382,7 @@ impl IrqIf for IrqIfImpl {
             let irq17 = pch_pic::debug_snapshot(17);
             let irq18 = pch_pic::debug_snapshot(18);
             let irq19 = pch_pic::debug_snapshot(19);
-            info!(
+            debug!(
                 "LoongArch IRQ handle entry: irq={:?}, injector_registered={}, eio_enable={:#x}, \
                  eio_bounce={:#x}, eio_isr={:#x}, pch16={:?}, pch17={:?}, pch18={:?}, pch19={:?}",
                 irq,
@@ -229,17 +405,37 @@ impl IrqIf for IrqIfImpl {
 
             #[cfg(feature = "hypervisor")]
             {
-                let injector = VIRTUAL_IRQ_INJECTOR.load(Ordering::Acquire);
-                if !injector.is_null() {
-                    if PASSTHROUGH_IRQ_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
-                        info!("Injecting passthrough external IRQ {ex_irq} into guest");
+                if let Some((vm_id, vcpu_id, guest_vector)) = guest_route(ex_irq) {
+                    set_irq_bit(&GUEST_IRQ_PENDING, ex_irq);
+                    set_irq_bit(&GUEST_IRQ_DELEGATED, ex_irq);
+                    clear_irq_bit(&GUEST_IRQ_COMPLETED_OBSERVED, ex_irq);
+
+                    let injector = VIRTUAL_IRQ_INJECTOR.load(Ordering::Acquire);
+                    if injector.is_null() {
+                        warn!(
+                            "LoongArch guest-owned IRQ {ex_irq} has no virtual IRQ injector; \
+                             leaving it pending for guest"
+                        );
+                        return Some(ex_irq);
                     }
+
+                    if PASSTHROUGH_IRQ_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
+                        debug!(
+                            "LoongArch route physical IRQ {ex_irq} to VM[{vm_id}] VCpu[{vcpu_id}] \
+                             guest vector {guest_vector}"
+                        );
+                    }
+                    GUEST_IRQ_INJECT_COUNT[ex_irq].fetch_add(1, Ordering::AcqRel);
                     // SAFETY: The injector is registered through
                     // register_virtual_irq_injector as a valid function pointer.
                     unsafe {
-                        core::mem::transmute::<*mut (), fn(usize)>(injector)(ex_irq);
+                        core::mem::transmute::<*mut (), fn(usize, usize, usize)>(injector)(
+                            vm_id,
+                            vcpu_id,
+                            guest_vector,
+                        );
                     }
-                    eiointc::complete_irq(ex_irq);
+                    clear_irq_bit(&GUEST_IRQ_PENDING, ex_irq);
                     return Some(ex_irq);
                 }
             }

@@ -35,8 +35,20 @@ impl VmmIf for VmmImpl {
 
     fn inject_interrupt(vm_id: VMId, vcpu_id: VCpuId, vector: InterruptVector) {
         if VMM_INJECT_INTERRUPT_LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
-            info!("VMM inject interrupt: vm={vm_id}, vcpu={vcpu_id}, vector={vector}");
+            debug!("VMM inject interrupt: vm={vm_id}, vcpu={vcpu_id}, vector={vector}");
         }
+
+        let current = ax_task::current();
+        if let Some(task) = current.try_as_vcpu_task()
+            && task.vm().id() == vm_id
+            && task.vcpu.id() == vcpu_id
+        {
+            if let Err(err) = task.vcpu.inject_interrupt(vector as usize) {
+                warn!("inject interrupt {vector} to VM[{vm_id}] VCpu[{vcpu_id}] failed: {err:?}");
+            }
+            return;
+        }
+
         let _ = vmm::with_vm_and_vcpu(vm_id, vcpu_id, move |_, vcpu| {
             if let Err(err) = vcpu.inject_interrupt(vector as usize) {
                 warn!("inject interrupt {vector} to VM[{vm_id}] VCpu[{vcpu_id}] failed: {err:?}");
@@ -50,7 +62,7 @@ impl VmmIf for VmmImpl {
             for vcpu in vm.vcpu_list() {
                 if vcpu_set.get(vcpu.id()) {
                     if VMM_INJECT_INTERRUPT_LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
-                        info!(
+                        debug!(
                             "VMM inject interrupt to cpu set: vm={vm_id}, vcpu={}, vector={vector}",
                             vcpu.id()
                         );

@@ -6,6 +6,8 @@ pub mod cache;
 use ax_kspin::SpinNoIrq as Mutex;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::task::AsVCpuTask;
+
 const CSR_GSTAT: u16 = 0x50;
 const CSR_GINTC: u16 = 0x52;
 
@@ -20,15 +22,12 @@ const GSTAT_GID_SHIFT: usize = 16;
 const GINTC_HWIS_MASK: usize = 0xff;
 const GINTC_HWIS_SHIFT: usize = 0;
 
-const INT_HWI0: usize = 2;
-const INT_HWI7: usize = 9;
+pub const INT_HWI0: usize = 2;
+pub const INT_HWI7: usize = 9;
 const INT_IPI: usize = 12;
 
 static INJECT_INT_LOCK: Mutex<()> = Mutex::new(());
 static LOONGARCH_INJECT_INTERRUPT_LOGS: AtomicUsize = AtomicUsize::new(0);
-static PASSTHROUGH_IRQ_TARGET: AtomicUsize = AtomicUsize::new(usize::MAX);
-
-const IRQ_TARGET_VM_SHIFT: usize = 32;
 
 #[inline(always)]
 unsafe fn csr_read<const CSR_NUM: u16>() -> usize {
@@ -152,6 +151,14 @@ pub fn hardware_check() {
     info!("Current GID value: {}", current_gid());
 }
 
+pub fn init_guest_irq_routes(
+    vm_id: usize,
+    vcpu_id: usize,
+    routes: &[crate::vmm::fdt::LoongArchGuestIrqRoute],
+) {
+    api::init_guest_irq_routes(vm_id, vcpu_id, routes);
+}
+
 pub fn inject_interrupt(vector: usize) {
     if vector > INT_IPI {
         warn!("LoongArch64: invalid interrupt vector {vector}");
@@ -163,7 +170,7 @@ pub fn inject_interrupt(vector: usize) {
     unsafe {
         if (INT_HWI0..=INT_HWI7).contains(&vector) {
             if LOONGARCH_INJECT_INTERRUPT_LOGS.fetch_add(1, Ordering::Relaxed) < 128 {
-                info!(
+                debug!(
                     "LoongArch inject HWI: vector={}, gintc_before={:#x}, hwis_before={:#x}",
                     vector,
                     read_gintc(),
@@ -177,24 +184,22 @@ pub fn inject_interrupt(vector: usize) {
     }
 }
 
-pub fn set_passthrough_irq_target(vm_id: usize, vcpu_id: usize) {
-    let encoded = (vm_id << IRQ_TARGET_VM_SHIFT) | vcpu_id;
-    PASSTHROUGH_IRQ_TARGET.store(encoded, Ordering::Release);
-    info!("LoongArch passthrough IRQ target set to VM[{vm_id}] VCpu[{vcpu_id}]");
-}
+pub fn inject_passthrough_interrupt(vm_id: usize, vcpu_id: usize, vector: usize) {
+    if LOONGARCH_INJECT_INTERRUPT_LOGS.fetch_add(1, Ordering::Relaxed) < 128 {
+        debug!("LoongArch route passthrough IRQ to VM[{vm_id}] VCpu[{vcpu_id}]: vector={vector}");
+    }
 
-pub fn inject_passthrough_interrupt(vector: usize) {
-    let encoded = PASSTHROUGH_IRQ_TARGET.load(Ordering::Acquire);
-    if encoded == usize::MAX {
-        warn!("LoongArch passthrough IRQ has no target VM: vector={vector}");
+    let current = std::os::arceos::modules::ax_task::current();
+    if let Some(task) = current.try_as_vcpu_task()
+        && task.vm().id() == vm_id
+        && task.vcpu.id() == vcpu_id
+    {
+        if let Err(err) = task.vcpu.inject_interrupt(vector) {
+            warn!("LoongArch passthrough IRQ inject failed: vector={vector}, err={err:?}");
+        }
         return;
     }
 
-    let vm_id = encoded >> IRQ_TARGET_VM_SHIFT;
-    let vcpu_id = encoded & ((1usize << IRQ_TARGET_VM_SHIFT) - 1);
-    if LOONGARCH_INJECT_INTERRUPT_LOGS.fetch_add(1, Ordering::Relaxed) < 128 {
-        info!("LoongArch route passthrough IRQ to VM[{vm_id}] VCpu[{vcpu_id}]: vector={vector}");
-    }
     if let Some(()) = crate::vmm::with_vm_and_vcpu(vm_id, vcpu_id, |_, vcpu| {
         if let Err(err) = vcpu.inject_interrupt(vector) {
             warn!("LoongArch passthrough IRQ inject failed: vector={vector}, err={err:?}");

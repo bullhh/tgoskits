@@ -527,7 +527,7 @@ fn register_guest_timer(
         Duration::from_nanos(deadline_ns),
         alloc::boxed::Box::new(move |_| {
             if DEBUG_TIMER_CALLBACK_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
-                log::info!(
+                log::debug!(
                     "LoongArch guest timer callback: vm={}, vcpu={}, vector={}, deadline_ns={}",
                     vm_id,
                     vcpu_id,
@@ -536,7 +536,6 @@ fn register_guest_timer(
                 );
             }
             vmm::inject_interrupt(vm_id, vcpu_id, INT_TIMER as u8);
-            vmm::notify_vcpu_timer_expired(vm_id, vcpu_id);
         }),
     );
     *timer_token = Some(token);

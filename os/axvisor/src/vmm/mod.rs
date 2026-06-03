@@ -79,11 +79,20 @@ fn init_loongarch_passthrough_irq_target() {
         }
 
         matched += 1;
-        crate::hal::arch::set_passthrough_irq_target(vm.id(), 0);
+        let vcpu_id = 0usize;
+        let routes = crate::vmm::fdt::get_loongarch_guest_irq_routes(vm.id());
+        if routes.is_empty() {
+            warn!(
+                "VM[{}] has passthrough devices but no LoongArch guest IRQ route parsed from DTB",
+                vm.id()
+            );
+        } else {
+            crate::hal::arch::init_guest_irq_routes(vm.id(), vcpu_id, &routes);
+        }
     }
 
     if matched > 1 {
-        warn!("LoongArch passthrough IRQ target matched {matched} VMs; explicit routing is needed");
+        warn!("LoongArch passthrough IRQ routing matched {matched} VMs; check per-IRQ ownership");
     }
 }
 

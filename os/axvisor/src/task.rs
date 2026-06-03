@@ -46,6 +46,7 @@ impl TaskExt for VCpuTask {}
 
 pub trait AsVCpuTask {
     fn as_vcpu_task(&self) -> &VCpuTask;
+    fn try_as_vcpu_task(&self) -> Option<&VCpuTask>;
 }
 
 impl AsVCpuTask for TaskInner {
@@ -53,5 +54,9 @@ impl AsVCpuTask for TaskInner {
         self.task_ext()
             .expect("Not a VCpuTask")
             .downcast_ref::<VCpuTask>()
+    }
+
+    fn try_as_vcpu_task(&self) -> Option<&VCpuTask> {
+        Some(self.task_ext()?.downcast_ref::<VCpuTask>())
     }
 }
