@@ -34,3 +34,9 @@ pub fn dcache_range(op: CacheOp, addr: VirtAddr, size: usize) {
         core::arch::asm!("dbar 0");
     }
 }
+
+pub fn sync_icache() {
+    unsafe {
+        core::arch::asm!("ibar 0");
+    }
+}

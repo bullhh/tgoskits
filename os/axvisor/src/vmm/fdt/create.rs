@@ -318,22 +318,24 @@ fn add_memory_node(
             .min(crate_config.kernel.memory_regions.len())
     };
 
-    if new_memory.len() != crate_config.kernel.memory_regions.len() {
-        warn!(
-            "VM memory region count {} does not match config region count {}; filtering /memory by zipped order",
-            new_memory.len(),
-            crate_config.kernel.memory_regions.len()
-        );
-    }
-
     let mut new_value: Vec<u32> = Vec::new();
-    for (mem, _cfg) in new_memory.iter().take(configured_region_count).zip(
-        crate_config
-            .kernel
-            .memory_regions
+    for cfg in crate_config
+        .kernel
+        .memory_regions
+        .iter()
+        .take(configured_region_count)
+    {
+        let Some(mem) = new_memory
             .iter()
-            .take(configured_region_count),
-    ) {
+            .find(|region| region.gpa.as_usize() == cfg.gpa && region.size() == cfg.size)
+        else {
+            warn!(
+                "Configured guest memory region [{:#x}, {:#x}) is not mapped; skipping /memory entry",
+                cfg.gpa,
+                cfg.gpa + cfg.size
+            );
+            continue;
+        };
         let gpa = mem.gpa.as_usize() as u64;
         let size = mem.size() as u64;
         new_value.push((gpa >> 32) as u32);
@@ -787,7 +789,7 @@ pub(crate) fn calculate_dtb_load_addr(vm: VMRef, fdt_size: usize) -> GuestPhysAd
 
     vm.with_config(|config| {
         let dtb_addr = if let Some(addr) = config.image_config.dtb_load_gpa
-            && !main_memory.is_identical()
+            && (cfg!(target_arch = "loongarch64") || !main_memory.is_identical())
         {
             // If dtb_load_gpa is already set, use the original value
             addr

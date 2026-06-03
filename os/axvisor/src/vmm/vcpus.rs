@@ -39,6 +39,12 @@ use crate::{
 };
 
 const KERNEL_STACK_SIZE: usize = 0x40000; // 256 KiB
+#[cfg(target_arch = "loongarch64")]
+static LOONGARCH_IDLE_WAIT_LOGS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "loongarch64")]
+static LOONGARCH_IDLE_PENDING_LOGS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "loongarch64")]
+static LOONGARCH_NOTIFY_LOGS: AtomicUsize = AtomicUsize::new(0);
 
 /// A global static BTreeMap that holds the wait queues for VCpus
 /// associated with their respective VMs, identified by their VM IDs.
@@ -107,6 +113,7 @@ pub struct VMVCpus {
     /// This number is incremented when a VCpu starts running and decremented when it exits because
     /// of the VM being shutdown.
     running_halting_vcpu_count: AtomicUsize,
+    event_count: AtomicUsize,
 }
 
 impl VMVCpus {
@@ -125,6 +132,7 @@ impl VMVCpus {
             wait_queue: WaitQueue::new(),
             vcpu_task_list: Vec::with_capacity(vm.vcpu_num()),
             running_halting_vcpu_count: AtomicUsize::new(0),
+            event_count: AtomicUsize::new(0),
         }
     }
 
@@ -154,8 +162,17 @@ impl VMVCpus {
         self.wait_queue.wait_until(condition)
     }
 
+    #[cfg(target_arch = "loongarch64")]
+    fn wait_timeout_until<F>(&self, dur: Duration, condition: F) -> bool
+    where
+        F: Fn() -> bool,
+    {
+        self.wait_queue.wait_timeout_until(dur, condition)
+    }
+
     #[allow(dead_code)]
     fn notify_one(&mut self) {
+        self.event_count.fetch_add(1, Ordering::Release);
         // FIXME: `WaitQueue::len` is removed
         // info!("Current wait queue length: {}", self.wait_queue.len());
         self.wait_queue.notify_one(false);
@@ -164,7 +181,12 @@ impl VMVCpus {
     /// Notify all waiting vCPU threads to wake up.
     /// This is useful when shutting down a VM to ensure all vCPUs can check the shutdown flag.
     fn notify_all(&mut self) {
+        self.event_count.fetch_add(1, Ordering::Release);
         self.wait_queue.notify_all(false);
+    }
+
+    fn event_count(&self) -> usize {
+        self.event_count.load(Ordering::Acquire)
     }
 
     /// Increments the count of running or halting VCpus by one.
@@ -215,6 +237,21 @@ where
         .wait_until(condition)
 }
 
+#[cfg(target_arch = "loongarch64")]
+fn wait_timeout_for<F>(vm_id: usize, dur: Duration, condition: F) -> bool
+where
+    F: Fn() -> bool,
+{
+    VM_VCPU_TASK_WAIT_QUEUE
+        .get(&vm_id)
+        .unwrap()
+        .wait_timeout_until(dur, condition)
+}
+
+fn event_count(vm_id: usize) -> usize {
+    VM_VCPU_TASK_WAIT_QUEUE.get(&vm_id).unwrap().event_count()
+}
+
 /// Notifies the primary VCpu task associated with the specified VM to wake up and resume execution.
 /// This function is used to notify the primary VCpu of a VM to start running after the VM has been booted.
 ///
@@ -228,6 +265,29 @@ pub(crate) fn notify_primary_vcpu(vm_id: usize) {
         .get_mut(&vm_id)
         .unwrap()
         .notify_one()
+}
+
+/// Notifies vCPU tasks associated with the specified VM to wake up.
+///
+/// This is used after injecting a virtual interrupt into a vCPU that may be
+/// blocked in the VM wait queue.
+pub(crate) fn notify_vcpu(vm_id: usize, vcpu_id: usize) {
+    if let Some(vm_vcpus) = VM_VCPU_TASK_WAIT_QUEUE.get_mut(&vm_id) {
+        if vcpu_id < vm_vcpus.vcpu_task_list.len() {
+            #[cfg(target_arch = "loongarch64")]
+            let before_events = vm_vcpus.event_count();
+            vm_vcpus.notify_all();
+            #[cfg(target_arch = "loongarch64")]
+            if LOONGARCH_NOTIFY_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
+                trace!(
+                    "VM[{vm_id}] VCpu[{vcpu_id}] notify_vcpu: events {} -> {}, task_count={}",
+                    before_events,
+                    vm_vcpus.event_count(),
+                    vm_vcpus.vcpu_task_list.len()
+                );
+            }
+        }
+    }
 }
 
 /// Notifies all VCpu tasks associated with the specified VM to wake up.
@@ -451,135 +511,188 @@ fn vcpu_run() {
 
     loop {
         match vm.run_vcpu(vcpu_id) {
-            Ok(exit_reason) => {
-                match exit_reason {
-                    AxVCpuExitReason::Hypercall { nr, args } => {
-                        debug!("Hypercall [{nr}] args {args:x?}");
-                        use crate::vmm::hvc::HyperCall;
+            Ok(exit_reason) => match exit_reason {
+                AxVCpuExitReason::Hypercall { nr, args } => {
+                    debug!("Hypercall [{nr}] args {args:x?}");
+                    use crate::vmm::hvc::HyperCall;
 
-                        match HyperCall::new(vcpu.clone(), vm.clone(), nr, args) {
-                            Ok(hypercall) => {
-                                let ret_val = match hypercall.execute() {
-                                    Ok(ret_val) => ret_val as isize,
-                                    Err(err) => {
-                                        warn!("Hypercall [{nr:#x}] failed: {err:?}");
-                                        -1
-                                    }
-                                };
-                                vcpu.set_return_value(ret_val as usize);
-                            }
-                            Err(err) => {
-                                warn!("Hypercall [{nr:#x}] failed: {err:?}");
-                            }
-                        }
-                    }
-                    AxVCpuExitReason::FailEntry {
-                        hardware_entry_failure_reason,
-                    } => {
-                        warn!(
-                            "VM[{vm_id}] VCpu[{vcpu_id}] run failed with exit code {hardware_entry_failure_reason}"
-                        );
-                    }
-                    AxVCpuExitReason::ExternalInterrupt { vector } => {
-                        debug!("VM[{vm_id}] run VCpu[{vcpu_id}] get irq {vector}");
-
-                        // TODO: maybe move this irq dispatcher to lower layer to accelerate the interrupt handling
-                        ax_hal::trap::irq_handler(vector as usize);
-                        super::timer::check_events();
-                        #[cfg(target_arch = "riscv64")]
-                        {
-                            vcpu.get_arch_vcpu().latch_hvip_from_hw();
-                        }
-                    }
-                    AxVCpuExitReason::Halt => {
-                        debug!("VM[{vm_id}] run VCpu[{vcpu_id}] Halt");
-                        wait(vm_id)
-                    }
-                    AxVCpuExitReason::Idle => {
-                        trace!("VM[{vm_id}] run VCpu[{vcpu_id}] Idle");
-                        super::timer::check_events();
-                        busy_wait(Duration::from_micros(50));
-                    }
-                    AxVCpuExitReason::Nothing => {
-                        super::timer::check_events();
-                    }
-                    AxVCpuExitReason::CpuDown { _state } => {
-                        warn!("VM[{vm_id}] run VCpu[{vcpu_id}] CpuDown state {_state:#x}");
-                        wait(vm_id)
-                    }
-                    AxVCpuExitReason::CpuUp {
-                        target_cpu,
-                        entry_point,
-                        arg,
-                    } => {
-                        info!(
-                            "VM[{vm_id}]'s VCpu[{vcpu_id}] try to boot target_cpu [{target_cpu}] entry_point={entry_point:x} arg={arg:#x}"
-                        );
-
-                        // Get the mapping relationship between all vCPUs and physical CPUs from the configuration
-                        let vcpu_mappings = vm.get_vcpu_affinities_pcpu_ids();
-
-                        // Find the vCPU ID corresponding to the physical ID
-                        let target_vcpu_id = vcpu_mappings
-                            .iter()
-                            .find_map(|(vcpu_id, _, phys_id)| {
-                                if *phys_id == target_cpu as usize {
-                                    Some(*vcpu_id)
-                                } else {
-                                    None
+                    match HyperCall::new(vcpu.clone(), vm.clone(), nr, args) {
+                        Ok(hypercall) => {
+                            let ret_val = match hypercall.execute() {
+                                Ok(ret_val) => ret_val as isize,
+                                Err(err) => {
+                                    warn!("Hypercall [{nr:#x}] failed: {err:?}");
+                                    -1
                                 }
-                            })
-                            .unwrap_or_else(|| {
-                                panic!("Physical CPU ID {target_cpu} not found in VM configuration",)
-                            });
-
-                        vcpu_on(vm.clone(), target_vcpu_id, entry_point, arg as _);
-                        #[cfg(not(target_arch = "riscv64"))]
-                        vcpu.set_gpr(0, 0);
-                        #[cfg(target_arch = "riscv64")]
-                        vcpu.set_gpr(riscv_vcpu::GprIndex::A0 as usize, 0);
-                    }
-                    AxVCpuExitReason::SystemDown => {
-                        warn!("VM[{vm_id}] run VCpu[{vcpu_id}] SystemDown");
-                        vm.shutdown().expect("VM shutdown failed");
-                        // Notify all vCPUs to wake up to check the shutdown flag
-                        notify_all_vcpus(vm_id);
-                    }
-                    AxVCpuExitReason::SendIPI {
-                        target_cpu,
-                        target_cpu_aux,
-                        send_to_all,
-                        send_to_self,
-                        vector,
-                    } => {
-                        debug!(
-                            "VM[{vm_id}] run VCpu[{vcpu_id}] SendIPI, target_cpu={target_cpu:#x}, target_cpu_aux={target_cpu_aux:#x}, vector={vector}",
-                        );
-                        if send_to_all {
-                            unimplemented!("Send IPI to all CPUs is not implemented yet");
+                            };
+                            vcpu.set_return_value(ret_val as usize);
                         }
-
-                        if target_cpu == vcpu_id as u64 || send_to_self {
-                            inject_interrupt(vector as _);
-                        } else {
-                            vm.inject_interrupt_to_vcpu(
-                                CpuMask::one_shot(target_cpu as _),
-                                vector as _,
-                            )
-                            .unwrap();
+                        Err(err) => {
+                            warn!("Hypercall [{nr:#x}] failed: {err:?}");
                         }
-                    }
-                    AxVCpuExitReason::NestedPageFault { addr, access_flags } => {
-                        error!(
-                            "VM[{vm_id}] VCpu[{vcpu_id}] unresolvable NestedPageFault: {addr:#x?}, {access_flags:?}"
-                        );
-                        break;
-                    }
-                    e => {
-                        warn!("VM[{vm_id}] run VCpu[{vcpu_id}] unhandled vmexit: {e:?}");
                     }
                 }
-            }
+                AxVCpuExitReason::FailEntry {
+                    hardware_entry_failure_reason,
+                } => {
+                    warn!(
+                        "VM[{vm_id}] VCpu[{vcpu_id}] run failed with exit code {hardware_entry_failure_reason}"
+                    );
+                }
+                AxVCpuExitReason::ExternalInterrupt { vector } => {
+                    debug!("VM[{vm_id}] run VCpu[{vcpu_id}] get irq {vector}");
+
+                    // TODO: maybe move this irq dispatcher to lower layer to accelerate the interrupt handling
+                    ax_hal::trap::irq_handler(vector as usize);
+                    super::timer::check_events();
+                    #[cfg(target_arch = "riscv64")]
+                    {
+                        vcpu.get_arch_vcpu().latch_hvip_from_hw();
+                    }
+                }
+                AxVCpuExitReason::Halt => {
+                    debug!("VM[{vm_id}] run VCpu[{vcpu_id}] Halt");
+                    wait(vm_id)
+                }
+                AxVCpuExitReason::Idle => {
+                    trace!("VM[{vm_id}] run VCpu[{vcpu_id}] Idle");
+                    #[cfg(target_arch = "loongarch64")]
+                    {
+                        let observed_events = event_count(vm_id);
+                        super::timer::check_events();
+                        if vcpu.get_arch_vcpu().has_enabled_pending_interrupt() {
+                            if LOONGARCH_IDLE_PENDING_LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
+                                trace!(
+                                    "VM[{vm_id}] VCpu[{vcpu_id}] LoongArch idle skip wait: \
+                                     enabled pending interrupt exists"
+                                );
+                            }
+                            continue;
+                        }
+                        let idle_timeout = vcpu.get_arch_vcpu().idle_wait_timeout();
+                        let log_index = LOONGARCH_IDLE_WAIT_LOGS.fetch_add(1, Ordering::Relaxed);
+                        if log_index < 16 {
+                            let irq_state = ax_hal::asm::irq_debug_snapshot();
+                            trace!(
+                                "VM[{vm_id}] VCpu[{vcpu_id}] LoongArch idle wait enter: \
+                                 observed_events={}, timeout={:?}, running={}, irq_state={:?}",
+                                observed_events,
+                                idle_timeout,
+                                vm.running(),
+                                irq_state
+                            );
+                        }
+
+                        ax_hal::asm::set_timer_irq_enabled(true);
+                        ax_hal::asm::enable_irqs();
+                        let timed_out = wait_timeout_for(vm_id, idle_timeout, || {
+                            event_count(vm_id) != observed_events || !vm.running()
+                        });
+                        ax_hal::asm::disable_irqs();
+                        ax_hal::asm::set_timer_irq_enabled(false);
+
+                        let current_events = event_count(vm_id);
+                        if log_index < 16 {
+                            trace!(
+                                "VM[{vm_id}] VCpu[{vcpu_id}] LoongArch idle wait returned: \
+                                 timed_out={}, observed_events={}, current_events={}, running={}",
+                                timed_out,
+                                observed_events,
+                                current_events,
+                                vm.running()
+                            );
+                        }
+                        continue;
+                    }
+                    #[cfg(not(target_arch = "loongarch64"))]
+                    {
+                        let observed_events = event_count(vm_id);
+                        super::timer::check_events();
+                        let _ = observed_events;
+                        wait_for(vm_id, || {
+                            event_count(vm_id) != observed_events || !vm.running()
+                        });
+                    }
+                }
+                AxVCpuExitReason::Nothing => {
+                    super::timer::check_events();
+                }
+                AxVCpuExitReason::CpuDown { _state } => {
+                    warn!("VM[{vm_id}] run VCpu[{vcpu_id}] CpuDown state {_state:#x}");
+                    wait(vm_id)
+                }
+                AxVCpuExitReason::CpuUp {
+                    target_cpu,
+                    entry_point,
+                    arg,
+                } => {
+                    info!(
+                        "VM[{vm_id}]'s VCpu[{vcpu_id}] try to boot target_cpu [{target_cpu}] entry_point={entry_point:x} arg={arg:#x}"
+                    );
+
+                    // Get the mapping relationship between all vCPUs and physical CPUs from the configuration
+                    let vcpu_mappings = vm.get_vcpu_affinities_pcpu_ids();
+
+                    // Find the vCPU ID corresponding to the physical ID
+                    let target_vcpu_id = vcpu_mappings
+                        .iter()
+                        .find_map(|(vcpu_id, _, phys_id)| {
+                            if *phys_id == target_cpu as usize {
+                                Some(*vcpu_id)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("Physical CPU ID {target_cpu} not found in VM configuration",)
+                        });
+
+                    vcpu_on(vm.clone(), target_vcpu_id, entry_point, arg as _);
+                    #[cfg(not(target_arch = "riscv64"))]
+                    vcpu.set_gpr(0, 0);
+                    #[cfg(target_arch = "riscv64")]
+                    vcpu.set_gpr(riscv_vcpu::GprIndex::A0 as usize, 0);
+                }
+                AxVCpuExitReason::SystemDown => {
+                    warn!("VM[{vm_id}] run VCpu[{vcpu_id}] SystemDown");
+                    vm.shutdown().expect("VM shutdown failed");
+                    // Notify all vCPUs to wake up to check the shutdown flag
+                    notify_all_vcpus(vm_id);
+                }
+                AxVCpuExitReason::SendIPI {
+                    target_cpu,
+                    target_cpu_aux,
+                    send_to_all,
+                    send_to_self,
+                    vector,
+                } => {
+                    debug!(
+                        "VM[{vm_id}] run VCpu[{vcpu_id}] SendIPI, target_cpu={target_cpu:#x}, target_cpu_aux={target_cpu_aux:#x}, vector={vector}",
+                    );
+                    if send_to_all {
+                        unimplemented!("Send IPI to all CPUs is not implemented yet");
+                    }
+
+                    if target_cpu == vcpu_id as u64 || send_to_self {
+                        inject_interrupt(vector as _);
+                    } else {
+                        vm.inject_interrupt_to_vcpu(
+                            CpuMask::one_shot(target_cpu as _),
+                            vector as _,
+                        )
+                        .unwrap();
+                    }
+                }
+                AxVCpuExitReason::NestedPageFault { addr, access_flags } => {
+                    error!(
+                        "VM[{vm_id}] VCpu[{vcpu_id}] unresolvable NestedPageFault: {addr:#x?}, {access_flags:?}"
+                    );
+                    break;
+                }
+                e => {
+                    warn!("VM[{vm_id}] run VCpu[{vcpu_id}] unhandled vmexit: {e:?}");
+                }
+            },
             Err(err) => {
                 error!("VM[{vm_id}] run VCpu[{vcpu_id}] get error {err:?}");
                 // wait(vm_id)

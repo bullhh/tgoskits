@@ -50,6 +50,9 @@ pub struct AxVCpuConfig {
     /// Architecture-specific boot arguments passed in a0-a2 on LoongArch64.
     #[cfg(target_arch = "loongarch64")]
     pub boot_args: [usize; 3],
+    /// Initial guest stack top for LoongArch64 Linux EFI-style boot.
+    #[cfg(target_arch = "loongarch64")]
+    pub boot_stack_top: usize,
 }
 
 /// Ramdisk image information.
@@ -112,6 +115,8 @@ impl From<AxVMCrateConfig> for AxVMConfig {
                 ap_entry: GuestPhysAddr::from(cfg.kernel.entry_point),
                 #[cfg(target_arch = "loongarch64")]
                 boot_args: [0; 3],
+                #[cfg(target_arch = "loongarch64")]
+                boot_stack_top: 0,
             },
             image_config: VMImageConfig {
                 kernel_load_gpa: GuestPhysAddr::from(cfg.kernel.kernel_load_addr),

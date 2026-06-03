@@ -76,7 +76,7 @@ where
     );
     let timer_list = unsafe { TIMER_LIST.current_ref_mut_raw() };
     let mut timers = timer_list.lock();
-    let token = TOKEN.fetch_add(1, Ordering::Release);
+    let token = TOKEN.fetch_add(1, Ordering::Release) + 1;
     let event = VmmTimerEvent::new(token, handler);
     timers.set(TimeValue::from_nanos(deadline), event);
     token
@@ -123,4 +123,6 @@ pub fn init_percpu() {
     info!("Initing HV Timer...");
     let timer_list = unsafe { TIMER_LIST.current_ref_mut_raw() };
     timer_list.init_once(SpinNoIrq::new(TimerList::new()));
+    #[cfg(target_arch = "loongarch64")]
+    std::os::arceos::modules::ax_task::register_timer_callback(|_| check_events());
 }

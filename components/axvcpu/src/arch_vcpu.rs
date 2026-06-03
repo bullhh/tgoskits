@@ -99,17 +99,7 @@ pub trait AxArchVCpu: Sized {
         _hpa: HostPhysAddr,
         _access_flags: MappingFlags,
         _page_size: PageSize,
-        _pair_mapping: Option<(HostPhysAddr, MappingFlags)>,
     ) -> AxResult<bool> {
         Ok(false)
-    }
-
-    /// Completes architecture-specific instruction emulation after the VM
-    /// layer fetched the trapping instruction from guest memory.
-    fn handle_fetched_guest_instruction(
-        &mut self,
-        _ins: u32,
-    ) -> AxResult<Option<AxVCpuExitReason>> {
-        Ok(None)
     }
 }

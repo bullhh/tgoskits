@@ -32,6 +32,7 @@ pub mod loongarch_linux {
     use alloc::vec::Vec;
 
     use ax_errno::{AxResult, ax_err_type};
+    use axvm::{VMMemoryRegion, config::AxVMCrateConfig};
 
     use crate::vmm::{VMRef, images::load_vm_image_from_memory};
 
@@ -43,6 +44,8 @@ pub mod loongarch_linux {
     const CONFIG_TABLE_GPA: usize = BOOTINFO_GPA + 0x3000;
     const BOOT_MEMMAP_GPA: usize = BOOTINFO_GPA + 0x4000;
     const INITRD_TABLE_GPA: usize = BOOTINFO_GPA + 0x5000;
+    const BOOT_STACK_GPA: usize = 0x000f_0000;
+    const BOOT_STACK_SIZE: usize = 0x0001_0000;
     const EFI_MEMORY_WB: u64 = 1 << 3;
     const EFI_SYSTEM_TABLE_SIGNATURE: u64 = 0x5453_5953_2049_4249;
     const EFI_2_10_SYSTEM_TABLE_REVISION: u32 = (2 << 16) | 10;
@@ -51,7 +54,7 @@ pub mod loongarch_linux {
     const EFI_CONVENTIONAL_MEMORY: u32 = 7;
     const EFI_MEMORY_DESC_SIZE: usize = 40;
 
-    pub fn setup_bootinfo(vm: VMRef, crate_config: &axvm::config::AxVMCrateConfig) -> AxResult {
+    pub fn setup_bootinfo(vm: VMRef, crate_config: &AxVMCrateConfig) -> AxResult {
         let bootargs =
             crate_config.kernel.cmdline.clone().ok_or_else(|| {
                 ax_err_type!(InvalidInput, "LoongArch Linux requires kernel.cmdline")
@@ -85,7 +88,8 @@ pub mod loongarch_linux {
         }
         load_vm_image_from_memory(&vendor, VENDOR_GPA.into(), vm.clone())?;
 
-        let regions = vm.memory_regions();
+        let vm_regions = vm.memory_regions();
+        let regions = efi_memory_regions(&vm_regions, crate_config);
         let map_size = regions.len() * EFI_MEMORY_DESC_SIZE;
         let mut boot_memmap = Vec::new();
         write_u64(&mut boot_memmap, map_size as u64);
@@ -165,15 +169,59 @@ pub mod loongarch_linux {
         write_u64(&mut systab, CONFIG_TABLE_GPA as u64);
         load_vm_image_from_memory(&systab, SYSTAB_GPA.into(), vm.clone())?;
 
+        let boot_stack = [0u8; BOOT_STACK_SIZE];
+        load_vm_image_from_memory(&boot_stack, BOOT_STACK_GPA.into(), vm.clone())?;
+
         vm.with_config(|config| {
             config.cpu_config.boot_args = [1, CMDLINE_GPA, SYSTAB_GPA];
+            config.cpu_config.boot_stack_top = BOOT_STACK_GPA + BOOT_STACK_SIZE;
         });
         info!(
-            "LoongArch Linux bootinfo: cmdline={:#x}, systab={:#x}, dtb={:?}, initrd={:?}",
-            CMDLINE_GPA, SYSTAB_GPA, dtb_addr, initrd_range
+            "LoongArch Linux bootinfo: cmdline={:#x}, systab={:#x}, dtb={:?}, initrd={:?}, \
+             boot_stack=[{:#x}, {:#x})",
+            CMDLINE_GPA,
+            SYSTAB_GPA,
+            dtb_addr,
+            initrd_range,
+            BOOT_STACK_GPA,
+            BOOT_STACK_GPA + BOOT_STACK_SIZE
         );
 
         Ok(())
+    }
+
+    fn efi_memory_regions<'a>(
+        regions: &'a [VMMemoryRegion],
+        crate_config: &AxVMCrateConfig,
+    ) -> Vec<&'a VMMemoryRegion> {
+        let configured_region_count = if crate_config.kernel.configured_memory_region_count == 0 {
+            crate_config.kernel.memory_regions.len()
+        } else {
+            crate_config
+                .kernel
+                .configured_memory_region_count
+                .min(crate_config.kernel.memory_regions.len())
+        };
+
+        crate_config
+            .kernel
+            .memory_regions
+            .iter()
+            .take(configured_region_count)
+            .filter_map(|cfg| {
+                let region = regions
+                    .iter()
+                    .find(|region| region.gpa.as_usize() == cfg.gpa && region.size() == cfg.size);
+                if region.is_none() {
+                    warn!(
+                        "Configured guest memory region [{:#x}, {:#x}) is not mapped; skipping EFI memmap entry",
+                        cfg.gpa,
+                        cfg.gpa + cfg.size
+                    );
+                }
+                region
+            })
+            .collect()
     }
 
     fn has_cmdline_arg(cmdline: &str, name: &str) -> bool {
@@ -679,6 +727,7 @@ pub fn load_vm_image_from_memory(
             (region.as_ptr() as usize).into(),
             region_len,
         );
+        crate::hal::arch::cache::sync_icache();
 
         // Update the position of the buffer.
         buffer_pos += bytes_to_write;
@@ -706,6 +755,7 @@ pub fn zero_vm_memory(load_addr: GuestPhysAddr, size: usize, vm: VMRef) -> AxRes
             (region.as_ptr() as usize).into(),
             region.len(),
         );
+        crate::hal::arch::cache::sync_icache();
     }
 
     Ok(())
@@ -865,6 +915,7 @@ pub mod fs {
                 (buffer.as_ptr() as usize).into(),
                 buffer.len(),
             );
+            crate::hal::arch::cache::sync_icache();
         }
 
         Ok(())

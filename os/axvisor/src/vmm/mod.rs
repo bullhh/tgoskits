@@ -59,10 +59,31 @@ pub fn init() {
     // Initialize guest VM according to config file.
     config::init_guest_vms();
 
+    #[cfg(target_arch = "loongarch64")]
+    init_loongarch_passthrough_irq_target();
+
     // Setup vCPUs, spawn an ax-task for the primary vCPU.
     info!("Setting up vcpus...");
     for vm in vm_list::get_vm_list() {
         vcpus::setup_vm_primary_vcpu(vm);
+    }
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn init_loongarch_passthrough_irq_target() {
+    let mut matched = 0usize;
+    for vm in vm_list::get_vm_list() {
+        let passthrough = vm.with_config(|cfg| !cfg.pass_through_devices().is_empty());
+        if !passthrough {
+            continue;
+        }
+
+        matched += 1;
+        crate::hal::arch::set_passthrough_irq_target(vm.id(), 0);
+    }
+
+    if matched > 1 {
+        warn!("LoongArch passthrough IRQ target matched {matched} VMs; explicit routing is needed");
     }
 }
 

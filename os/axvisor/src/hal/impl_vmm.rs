@@ -1,10 +1,13 @@
 use std::os::arceos::modules::ax_task;
 
 use axvisor_api::vmm::{InterruptVector, VCpuId, VCpuSet, VMId, VmmIf};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{task::AsVCpuTask, vmm};
 
 struct VmmImpl;
+
+static VMM_INJECT_INTERRUPT_LOGS: AtomicUsize = AtomicUsize::new(0);
 
 #[axvisor_api::api_impl]
 impl VmmIf for VmmImpl {
@@ -21,21 +24,50 @@ impl VmmIf for VmmImpl {
     }
 
     fn active_vcpus(_vm_id: VMId) -> Option<usize> {
-        todo!("active_vcpus")
+        vmm::with_vm(_vm_id, |vm| {
+            let mut active = 0usize;
+            for vcpu in vm.vcpu_list() {
+                active |= 1usize << vcpu.id();
+            }
+            active
+        })
     }
 
     fn inject_interrupt(vm_id: VMId, vcpu_id: VCpuId, vector: InterruptVector) {
-        let _ = vmm::with_vm_and_vcpu_on_pcpu(vm_id, vcpu_id, move |_, vcpu| {
-            vcpu.inject_interrupt(vector as usize).unwrap();
+        if VMM_INJECT_INTERRUPT_LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
+            info!("VMM inject interrupt: vm={vm_id}, vcpu={vcpu_id}, vector={vector}");
+        }
+        let _ = vmm::with_vm_and_vcpu(vm_id, vcpu_id, move |_, vcpu| {
+            if let Err(err) = vcpu.inject_interrupt(vector as usize) {
+                warn!("inject interrupt {vector} to VM[{vm_id}] VCpu[{vcpu_id}] failed: {err:?}");
+            }
+        });
+        vmm::vcpus::notify_vcpu(vm_id, vcpu_id);
+    }
+
+    fn inject_interrupt_to_cpus(vm_id: VMId, vcpu_set: VCpuSet, vector: InterruptVector) {
+        let _ = vmm::with_vm(vm_id, |vm| {
+            for vcpu in vm.vcpu_list() {
+                if vcpu_set.get(vcpu.id()) {
+                    if VMM_INJECT_INTERRUPT_LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
+                        info!(
+                            "VMM inject interrupt to cpu set: vm={vm_id}, vcpu={}, vector={vector}",
+                            vcpu.id()
+                        );
+                    }
+                    if let Err(err) = vcpu.inject_interrupt(vector as usize) {
+                        warn!(
+                            "inject interrupt {vector} to VM[{vm_id}] VCpu[{}] failed: {err:?}",
+                            vcpu.id()
+                        );
+                    }
+                    vmm::vcpus::notify_vcpu(vm_id, vcpu.id());
+                }
+            }
         });
     }
 
-    fn inject_interrupt_to_cpus(_vm_id: VMId, _vcpu_set: VCpuSet, _vector: InterruptVector) {
-        todo!("inject_interrupt_to_cpus")
-    }
-
-    fn notify_vcpu_timer_expired(_vm_id: VMId, _vcpu_id: VCpuId) {
-        todo!("notify_vcpu_timer_expired")
-        // vmm::timer::notify_timer_expired(vm_id, vcpu_id);
+    fn notify_vcpu_timer_expired(vm_id: VMId, vcpu_id: VCpuId) {
+        vmm::vcpus::notify_vcpu(vm_id, vcpu_id);
     }
 }

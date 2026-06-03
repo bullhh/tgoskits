@@ -1,3 +1,6 @@
+#[cfg(feature = "hypervisor")]
+use core::sync::atomic::{AtomicPtr, Ordering};
+
 use ax_plat::irq::{HandlerTable, IpiTarget, IrqHandler, IrqIf};
 use loongArch64::{
     iocsr::{iocsr_read_w, iocsr_write_w},
@@ -7,6 +10,8 @@ use loongArch64::{
     },
 };
 
+#[cfg(feature = "hypervisor")]
+use crate::config::devices::UART_IRQ;
 use crate::config::devices::{EIOINTC_IRQ, IPI_IRQ, TIMER_IRQ};
 
 // TODO: move these modules to a separate crate
@@ -17,6 +22,8 @@ mod pch_pic;
 pub const MAX_IRQ_COUNT: usize = 256;
 const IOCSR_IPI_SEND_CPU_SHIFT: u32 = 16;
 const IOCSR_IPI_SEND_BLOCKING: u32 = 1 << 31;
+#[cfg(feature = "hypervisor")]
+const PASSTHROUGH_WAKE_IRQS: &[usize] = &[UART_IRQ, 16, 17, 18, 19];
 
 // [Loongson 3A5000 Manual](https://loongson.github.io/LoongArch-Documentation/Loongson-3A5000-usermanual-EN.html)
 // See Section 10.2 for details about IPI registers
@@ -35,9 +42,39 @@ fn make_ipi_send_value(cpu_id: usize, vector: u32, blocking: bool) -> u32 {
 
 static IRQ_HANDLER_TABLE: HandlerTable<MAX_IRQ_COUNT> = HandlerTable::new();
 
+#[cfg(feature = "hypervisor")]
+static VIRTUAL_IRQ_INJECTOR: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+#[cfg(feature = "hypervisor")]
+static PASSTHROUGH_IRQ_LOGS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "hypervisor")]
+static IRQ_ENABLE_LOGS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "hypervisor")]
+static IRQ_HANDLE_LOGS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Registers the virtual interrupt injector used by hypervisor builds.
+#[cfg(feature = "hypervisor")]
+pub fn register_virtual_irq_injector(injector: fn(usize)) {
+    VIRTUAL_IRQ_INJECTOR.store(injector as *mut (), Ordering::Release);
+    info!("LoongArch platform virtual IRQ injector registered");
+}
+
 pub(crate) fn init() {
     eiointc::init();
     pch_pic::init();
+    #[cfg(feature = "hypervisor")]
+    for irq in PASSTHROUGH_WAKE_IRQS {
+        eiointc::enable_irq(*irq);
+        pch_pic::enable_irq(*irq);
+        let (eio_enable, eio_bounce, eio_isr) = eiointc::debug_snapshot(*irq);
+        let (pic_mask, pic_htmsi, pic_edge, pic_pol, pic_htv) = pch_pic::debug_snapshot(*irq);
+        info!(
+            "LoongArch passthrough wake IRQ init: irq={}, eio_enable={:#x}, eio_bounce={:#x}, \
+             eio_isr={:#x}, pch_mask={:#x}, pch_htmsi={:#x}, pch_edge={:#x}, pch_pol={:#x}, \
+             pch_htvec={:#x}",
+            *irq, eio_enable, eio_bounce, eio_isr, pic_mask, pic_htmsi, pic_edge, pic_pol, pic_htv
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +108,7 @@ impl IrqType {
         match self {
             IrqType::Timer => Some(LineBasedInterrupt::TIMER),
             IrqType::Ipi => Some(LineBasedInterrupt::IPI),
+            IrqType::Io => LineBasedInterrupt::from_bits(1 << EIOINTC_IRQ),
             _ => None,
         }
     }
@@ -96,6 +134,27 @@ impl IrqIf for IrqIfImpl {
                 } else {
                     eiointc::disable_irq(irq);
                     pch_pic::disable_irq(irq);
+                }
+                #[cfg(feature = "hypervisor")]
+                if IRQ_ENABLE_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
+                    let (eio_enable, eio_bounce, eio_isr) = eiointc::debug_snapshot(irq);
+                    let (pic_mask, pic_htmsi, pic_edge, pic_pol, pic_htv) =
+                        pch_pic::debug_snapshot(irq);
+                    info!(
+                        "LoongArch IRQ set_enable: irq={}, enabled={}, eio_enable={:#x}, \
+                         eio_bounce={:#x}, eio_isr={:#x}, pch_mask={:#x}, pch_htmsi={:#x}, \
+                         pch_edge={:#x}, pch_pol={:#x}, pch_htvec={:#x}",
+                        irq,
+                        enabled,
+                        eio_enable,
+                        eio_bounce,
+                        eio_isr,
+                        pic_mask,
+                        pic_htmsi,
+                        pic_edge,
+                        pic_pol,
+                        pic_htv
+                    );
                 }
             }
             _ => {}
@@ -139,11 +198,52 @@ impl IrqIf for IrqIfImpl {
     fn handle(irq: usize) -> Option<usize> {
         let mut irq = IrqType::new(irq);
 
+        #[cfg(feature = "hypervisor")]
+        if !matches!(irq, IrqType::Timer) && IRQ_HANDLE_LOGS.fetch_add(1, Ordering::Relaxed) < 128 {
+            let injector = VIRTUAL_IRQ_INJECTOR.load(Ordering::Acquire);
+            let (eio_enable, eio_bounce, eio_isr) = eiointc::debug_snapshot(EIOINTC_IRQ);
+            let irq16 = pch_pic::debug_snapshot(16);
+            let irq17 = pch_pic::debug_snapshot(17);
+            let irq18 = pch_pic::debug_snapshot(18);
+            let irq19 = pch_pic::debug_snapshot(19);
+            info!(
+                "LoongArch IRQ handle entry: irq={:?}, injector_registered={}, eio_enable={:#x}, \
+                 eio_bounce={:#x}, eio_isr={:#x}, pch16={:?}, pch17={:?}, pch18={:?}, pch19={:?}",
+                irq,
+                !injector.is_null(),
+                eio_enable,
+                eio_bounce,
+                eio_isr,
+                irq16,
+                irq17,
+                irq18,
+                irq19
+            );
+        }
+
         if matches!(irq, IrqType::Io) {
             let Some(ex_irq) = eiointc::claim_irq() else {
                 debug!("Spurious external IRQ");
                 return None;
             };
+
+            #[cfg(feature = "hypervisor")]
+            {
+                let injector = VIRTUAL_IRQ_INJECTOR.load(Ordering::Acquire);
+                if !injector.is_null() {
+                    if PASSTHROUGH_IRQ_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
+                        info!("Injecting passthrough external IRQ {ex_irq} into guest");
+                    }
+                    // SAFETY: The injector is registered through
+                    // register_virtual_irq_injector as a valid function pointer.
+                    unsafe {
+                        core::mem::transmute::<*mut (), fn(usize)>(injector)(ex_irq);
+                    }
+                    eiointc::complete_irq(ex_irq);
+                    return Some(ex_irq);
+                }
+            }
+
             irq = IrqType::Ex(ex_irq);
         }
 

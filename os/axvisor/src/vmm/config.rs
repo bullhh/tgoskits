@@ -14,9 +14,11 @@
 
 use ax_errno::AxResult;
 use axaddrspace::GuestPhysAddr;
+#[cfg(not(target_arch = "loongarch64"))]
+use axvm::config::adjusted_kernel_load_gpa;
 use axvm::{
     VMMemoryRegion,
-    config::{AxVMConfig, AxVMCrateConfig, VmMemMappingType, adjusted_kernel_load_gpa},
+    config::{AxVMConfig, AxVMCrateConfig, VmMemMappingType},
 };
 use core::alloc::Layout;
 
@@ -260,6 +262,13 @@ pub fn init_guest_vm(raw_cfg: &str) -> AxResult<usize> {
 }
 
 fn config_guest_address(vm: &VM, main_memory: &VMMemoryRegion) {
+    #[cfg(target_arch = "loongarch64")]
+    {
+        let _ = (vm, main_memory);
+        return;
+    }
+
+    #[cfg(not(target_arch = "loongarch64"))]
     vm.with_config(|config| {
         if let Some(kernel_addr) =
             adjusted_kernel_load_gpa(main_memory, config.image_config.bios_load_gpa)
@@ -297,5 +306,40 @@ fn vm_alloc_memorys(vm_create_config: &AxVMCrateConfig, vm: &VM) {
                     .expect("Failed to map memory region for VM");
             }
         }
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    map_loongarch_low_boot_window(vm_create_config, vm);
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn map_loongarch_low_boot_window(vm_create_config: &AxVMCrateConfig, vm: &VM) {
+    const LOW_BOOT_WINDOWS: [(usize, usize); 2] = [
+        (0x0000, 0x1000),
+        // Keep the EIOINTC page [0x1000, 0x2000) owned by passthrough MMIO.
+        (0x2000, 0x7e000),
+    ];
+
+    let needs_low_window = vm_create_config
+        .kernel
+        .memory_regions
+        .iter()
+        .all(|region| region.gpa >= 0x80000);
+    if !needs_low_window {
+        return;
+    }
+
+    for (gpa, size) in LOW_BOOT_WINDOWS {
+        info!(
+            "VM[{}] mapping LoongArch low boot window [{:#x}, {:#x}) for guest TLB refill walks",
+            vm.id(),
+            gpa,
+            gpa + size
+        );
+        vm.alloc_memory_region(
+            Layout::from_size_align(size, 0x1000).unwrap(),
+            Some(GuestPhysAddr::from(gpa)),
+        )
+        .expect("Failed to map LoongArch low boot window");
     }
 }
