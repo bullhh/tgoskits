@@ -298,13 +298,48 @@ fn need_cpu_node(phys_cpu_ids: &[usize], node: &Node, node_path: &str) -> bool {
 }
 
 /// Add memory node
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "loongarch64",
-    target_arch = "riscv64",
-    test
-))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
 fn add_memory_node(
+    new_memory: &[VMMemoryRegion],
+    crate_config: &AxVMCrateConfig,
+    new_fdt: &mut FdtWriter,
+) {
+    let configured_region_count = if crate_config.kernel.configured_memory_region_count == 0 {
+        crate_config.kernel.memory_regions.len()
+    } else {
+        crate_config
+            .kernel
+            .configured_memory_region_count
+            .min(crate_config.kernel.memory_regions.len())
+    };
+
+    if new_memory.len() != crate_config.kernel.memory_regions.len() {
+        warn!(
+            "VM memory region count {} does not match config region count {}; filtering /memory by zipped order",
+            new_memory.len(),
+            crate_config.kernel.memory_regions.len()
+        );
+    }
+
+    let mut new_value: Vec<u32> = Vec::new();
+    for (mem, _cfg) in new_memory.iter().take(configured_region_count).zip(
+        crate_config
+            .kernel
+            .memory_regions
+            .iter()
+            .take(configured_region_count),
+    ) {
+        push_memory_region_cells(&mut new_value, mem);
+    }
+    info!("Adding memory node with value: {new_value:x?}");
+    new_fdt
+        .property_array_u32("reg", new_value.as_ref())
+        .unwrap();
+    new_fdt.property_string("device_type", "memory").unwrap();
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn add_loongarch_memory_node(
     new_memory: &[VMMemoryRegion],
     crate_config: &AxVMCrateConfig,
     new_fdt: &mut FdtWriter,
@@ -336,18 +371,28 @@ fn add_memory_node(
             );
             continue;
         };
-        let gpa = mem.gpa.as_usize() as u64;
-        let size = mem.size() as u64;
-        new_value.push((gpa >> 32) as u32);
-        new_value.push((gpa & 0xFFFFFFFF) as u32);
-        new_value.push((size >> 32) as u32);
-        new_value.push((size & 0xFFFFFFFF) as u32);
+        push_memory_region_cells(&mut new_value, mem);
     }
     info!("Adding memory node with value: {new_value:x?}");
     new_fdt
         .property_array_u32("reg", new_value.as_ref())
         .unwrap();
     new_fdt.property_string("device_type", "memory").unwrap();
+}
+
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "riscv64",
+    test
+))]
+fn push_memory_region_cells(cells: &mut Vec<u32>, mem: &VMMemoryRegion) {
+    let gpa = mem.gpa.as_usize() as u64;
+    let size = mem.size() as u64;
+    cells.push((gpa >> 32) as u32);
+    cells.push((gpa & 0xFFFFFFFF) as u32);
+    cells.push((size >> 32) as u32);
+    cells.push((size & 0xFFFFFFFF) as u32);
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64", test))]
@@ -658,7 +703,7 @@ fn patch_loongarch_guest_fdt_for_runtime(
     }
 
     let memory_node = new_fdt.begin_node("memory").unwrap();
-    add_memory_node(memory_regions, crate_config, &mut new_fdt);
+    add_loongarch_memory_node(memory_regions, crate_config, &mut new_fdt);
     new_fdt.end_node(memory_node).unwrap();
 
     let root = node_stack.pop().unwrap();
