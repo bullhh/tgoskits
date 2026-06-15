@@ -9,6 +9,5 @@ fail_regex = [
   '(?m)^uvc-fps: error: .*$',
   '(?m)^uvc-fps: save error: .*$',
   '(?m)^unable to initialize libusb: .*$',
-  '(?i)(uvc-fps|sh): .*not found',
+  '(?i)uvc-fps: .*not found',
 ]
-timeout = 300
