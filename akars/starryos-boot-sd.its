@@ -1,0 +1,51 @@
+/dts-v1/;
+
+/ {
+    description = "StarryOS Wi-Fi boot.sd for normal SG2002 FIP";
+    #address-cells = <1>;
+
+    images {
+        kernel {
+            description = "StarryOS Wi-Fi kernel";
+            data = /incbin/("${kernel_bin}");
+            type = "kernel";
+            arch = "riscv";
+            os = "linux";
+            compression = "none";
+            load = <0x80200000>;
+            entry = <0x80200000>;
+
+            hash {
+                algo = "sha256";
+            };
+        };
+
+        fdt {
+            description = "LicheeRV Nano SG2002 StarryOS DTB";
+            data = /incbin/("${dtb_file}");
+            type = "flat_dt";
+            arch = "riscv";
+            compression = "none";
+
+            hash {
+                algo = "sha256";
+            };
+        };
+    };
+
+    configurations {
+        default = "config-cv1812cp_hd05085a_sd";
+
+        config-cv1812cp_hd05085a_sd {
+            description = "StarryOS SG2002 Wi-Fi via normal sdboot";
+            kernel = "kernel";
+            fdt = "fdt";
+        };
+
+        config {
+            description = "StarryOS SG2002 Wi-Fi";
+            kernel = "kernel";
+            fdt = "fdt";
+        };
+    };
+};

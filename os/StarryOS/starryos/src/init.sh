@@ -52,6 +52,54 @@ if [ -x /test_runner.sh ]; then
     echo "[init] /test_runner.sh started pid=$!"
 fi
 
+start_ssh_service() {
+    mkdir -p /run /var/run 2>/dev/null || true
+
+    if command -v dropbear >/dev/null 2>&1; then
+        dropbear -R -E -p 0.0.0.0:22 >/dev/console 2>&1 &
+        echo "[init] dropbear ssh started pid=$!"
+        return
+    fi
+
+    echo "[init] error: dropbear not found, skip ssh"
+}
+
+start_akars_web() {
+    AKARS_BIN=/root/akars/akars
+    if [ ! -x "$AKARS_BIN" ]; then
+        echo "[init] error: $AKARS_BIN not found or not executable, skip web control"
+        return
+    fi
+
+    (
+        export LD_LIBRARY_PATH="/root/AKA-00/lib:/root/akars/lib:/usr/local/lib:/usr/lib:/lib:${LD_LIBRARY_PATH:-}"
+
+        i=0
+        while [ "$i" -lt 30 ]; do
+            if [ -e /dev/ttyS1 ] && [ -e /dev/ttyS2 ]; then
+                break
+            fi
+            sleep 1
+            i=$((i + 1))
+        done
+
+        cd "$(dirname "$AKARS_BIN")" || cd /root || cd /
+        exec "$AKARS_BIN" serve \
+            --listen 0.0.0.0:8080 \
+            --motor /dev/ttyS1 \
+            --arm /dev/ttyS2 \
+            --camera /dev/cvi-usb-camera0
+    ) >/tmp/akars-web.log 2>&1 &
+    echo "[init] akars web started pid=$! log=/tmp/akars-web.log"
+}
+
+if [ -e /etc/starry-disable-autostart ]; then
+    echo "[init] autostart disabled by /etc/starry-disable-autostart"
+else
+    start_ssh_service
+    start_akars_web
+fi
+
 cd "$HOME" || cd /
 
 cat > /tmp/starry-shrc <<'EOF'

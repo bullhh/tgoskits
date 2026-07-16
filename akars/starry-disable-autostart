@@ -1,0 +1,6 @@
+# Marker file for StarryOS AKARS images.
+#
+# Copy this file to /etc/starry-disable-autostart in the board rootfs to disable
+# automatic dropbear and AKARS web startup during boot.
+#
+# The file content is ignored; only its existence matters.
